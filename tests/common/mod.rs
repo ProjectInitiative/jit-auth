@@ -181,9 +181,10 @@ impl TestEnv {
         let fakebin = self.fakebin.display().to_string();
         let realbin = self.realbin.display().to_string();
         let state = self.state_dir.display().to_string();
+        let sh = bash_shebang();
 
         let bw = format!(
-            r#"#!/usr/bin/env bash
+            r#"{sh}
 export BITWARDENCLI_APPDATA_DIR="${{BITWARDENCLI_APPDATA_DIR:-{root}/bwdata}}"
 mkdir -p "$BITWARDENCLI_APPDATA_DIR"
 state="{state}"
@@ -286,7 +287,7 @@ esac
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 
         let kr = format!(
-            r#"#!/usr/bin/env bash
+            r#"{sh}
 [ -f "{root}/keyring.fail" ] && {{ echo "fido2-keyring: failed" >&2; exit 1; }}
 entry="${{1:-}}"
 if [ "$entry" = "openbao/credentials" ]; then
@@ -312,11 +313,12 @@ fi
         fs::write(&p, kr).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let kubectl = r#"#!/usr/bin/env bash
-conf="${KUBECONFIG:?(test) KUBECONFIG not set by wrapper}"
-[ -r "$conf" ] || { echo "config unreadable" >&2; exit 1; }
+        let kubectl = format!(
+            r#"{sh}
+conf="${{KUBECONFIG:?(test) KUBECONFIG not set by wrapper}}"
+[ -r "$conf" ] || {{ echo "config unreadable" >&2; exit 1; }}
 content="$(cat "$conf")"
-case "${1:-}" in
+case "${{1:-}}" in
   get)
     case "$content" in
       *"current: two"*) echo "ran:get ctx=two" ;;
@@ -329,43 +331,50 @@ case "${1:-}" in
   use-namespace)
     printf 'context: one\nnamespace: kube-system\ncurrent: two\n' > "$conf"
     echo "mutated:namespace" ;;
-  *) echo "ran:${1:-}" ;;
+  *) echo "ran:${{1:-}}" ;;
 esac
-"#;
+"#
+        );
         for tool in ["kubectl", "kubectx", "kubens", "k9s"] {
             let p = self.realbin.join(tool);
-            fs::write(&p, kubectl).unwrap();
+            fs::write(&p, &kubectl).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let bao = r#"#!/usr/bin/env bash
-[ -n "${BAO_ADDR:-}" ] || { echo "BAO_ADDR not set" >&2; exit 1; }
-[ -n "${BAO_TOKEN:-}" ] || { echo "BAO_TOKEN not set by wrapper" >&2; exit 1; }
-if [ -n "${EXPECT_BAO_TOKEN:-}" ] && [ "$BAO_TOKEN" != "$EXPECT_BAO_TOKEN" ]; then
+        let bao = format!(
+            r#"{sh}
+[ -n "${{BAO_ADDR:-}}" ] || {{ echo "BAO_ADDR not set" >&2; exit 1; }}
+[ -n "${{BAO_TOKEN:-}}" ] || {{ echo "BAO_TOKEN not set by wrapper" >&2; exit 1; }}
+if [ -n "${{EXPECT_BAO_TOKEN:-}}" ] && [ "$BAO_TOKEN" != "$EXPECT_BAO_TOKEN" ]; then
   echo "WRONG_TOKEN:$BAO_TOKEN"; exit 1
 fi
 echo "bao:token-ok addr=$BAO_ADDR"
-if [ -n "${BAO_TEST_ENV_OUT:-}" ]; then env > "$BAO_TEST_ENV_OUT"; fi
-"#;
+if [ -n "${{BAO_TEST_ENV_OUT:-}}" ]; then env > "$BAO_TEST_ENV_OUT"; fi
+"#
+        );
         let p = self.realbin.join("bao");
         fs::write(&p, bao).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let bao_check = r#"#!/usr/bin/env bash
-[ "${BAO_TOKEN:-}" = "${EXPECT_BAO_TOKEN:-fake-minted-bao-token}" ] || { echo "BAD_BAO_TOKEN:${BAO_TOKEN:-empty}" >&2; exit 1; }
+        let bao_check = format!(
+            r#"{sh}
+[ "${{BAO_TOKEN:-}}" = "${{EXPECT_BAO_TOKEN:-fake-minted-bao-token}}" ] || {{ echo "BAD_BAO_TOKEN:${{BAO_TOKEN:-empty}}" >&2; exit 1; }}
 echo "bao-check:ok"
-"#;
+"#
+        );
         let p = self.realbin.join("bao-check");
         fs::write(&p, bao_check).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let rclone = r#"#!/usr/bin/env bash
-case "${1:-}" in
+        let rclone = format!(
+            r#"{sh}
+case "${{1:-}}" in
   mutate) printf '[gd]\ntoken = refreshed\n' > "$RCLONE_CONFIG" ;;
   truncate) : > "$RCLONE_CONFIG" ;;
   noop) cat "$RCLONE_CONFIG" >/dev/null ;;
 esac
-"#;
+"#
+        );
         let p = self.realbin.join("rclone");
         fs::write(&p, rclone).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
@@ -374,8 +383,20 @@ esac
     }
 
     pub fn write_session(&self, name: &str, body: &str) -> PathBuf {
-        self.write_exec(name, &format!("#!/usr/bin/env bash\n{body}\n"))
+        self.write_exec(name, &format!("{}\n{body}\n", bash_shebang()))
     }
+}
+
+fn bash_shebang() -> String {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("bash");
+            if cand.is_file() {
+                return format!("#!{}", cand.display());
+            }
+        }
+    }
+    "#!/bin/bash".to_string()
 }
 
 impl Drop for TestEnv {

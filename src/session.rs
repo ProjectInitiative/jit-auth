@@ -264,12 +264,10 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         .slots
         .values()
         .any(|s| s.source == SlotSource::Bitwarden);
-    let need_bao = session.slots.values().any(|s| {
-        matches!(
-            s.source,
-            SlotSource::Openbao | SlotSource::OpenbaoSelf
-        )
-    });
+    let need_bao = session
+        .slots
+        .values()
+        .any(|s| matches!(s.source, SlotSource::Openbao | SlotSource::OpenbaoSelf));
 
     let mut bw: Option<Bitwarden> = None;
     if need_bw {
@@ -305,20 +303,22 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
                 let client = bw
                     .as_ref()
                     .ok_or_else(|| anyhow!("Bitwarden backend not authenticated"))?;
-                client
-                    .fetch_notes(&slot.item)
-                    .with_context(|| format!("failed to retrieve slot '{slot_name}' from Bitwarden"))?
+                client.fetch_notes(&slot.item).with_context(|| {
+                    format!("failed to retrieve slot '{slot_name}' from Bitwarden")
+                })?
             }
             SlotSource::Openbao => {
                 let client = bao
                     .as_ref()
                     .ok_or_else(|| anyhow!("OpenBao backend not authenticated"))?;
-                let fetched = client.fetch_field(&slot.path, &slot.field).with_context(|| {
-                    format!(
-                        "failed to retrieve field '{}' for slot '{}' from OpenBao ({})",
-                        slot.field, slot_name, slot.path
-                    )
-                })?;
+                let fetched = client
+                    .fetch_field(&slot.path, &slot.field)
+                    .with_context(|| {
+                        format!(
+                            "failed to retrieve field '{}' for slot '{}' from OpenBao ({})",
+                            slot.field, slot_name, slot.path
+                        )
+                    })?;
                 if fetched.value.is_empty() {
                     bail!("failed to retrieve slot '{slot_name}' from OpenBao (empty)");
                 }
@@ -370,8 +370,11 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         .or_else(|| env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()))
         .ok_or_else(|| anyhow!("XDG_RUNTIME_DIR is not set"))?;
     let exe = env::current_exe().context("cannot determine jit-auth executable path")?;
-    let runtime_dir =
-        PathBuf::from(&runtime_base).join(format!("jit-auth-{}-{}", session.name, std::process::id()));
+    let runtime_dir = PathBuf::from(&runtime_base).join(format!(
+        "jit-auth-{}-{}",
+        session.name,
+        std::process::id()
+    ));
     let bin_dir = runtime_dir.join("bin");
     fs::create_dir_all(&bin_dir)
         .with_context(|| format!("cannot create runtime dir {}", runtime_dir.display()))?;
@@ -493,7 +496,10 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         thread::sleep(Duration::from_millis(25));
     };
 
-    println!("🔒 {} auth session terminated (credential gone)", session.name);
+    println!(
+        "🔒 {} auth session terminated (credential gone)",
+        session.name
+    );
     // Cleanup runs here: writebacks -> stop brokers -> remove dir -> revoke.
     drop(guard);
 
@@ -533,7 +539,7 @@ fn sh_quote(s: &str) -> String {
 
 fn wrapper_script(exe: &Path, socket: &Path, wrapper: &config::Wrapper) -> String {
     let mut line = String::new();
-    line.push_str("#!/usr/bin/env bash\n");
+    line.push_str("#!/bin/sh\n");
     line.push_str("exec ");
     line.push_str(&sh_quote(&exe.to_string_lossy()));
     line.push_str(" exec-client --socket ");
