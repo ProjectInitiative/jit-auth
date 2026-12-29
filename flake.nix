@@ -24,6 +24,11 @@
             version = "0.1.0";
             inherit src;
             cargoLock.lockFile = ./Cargo.lock;
+            postInstall = ''
+              for cmd in init add rm ls set get reencrypt; do
+                ln -s "$out/bin/fido2-keyring" "$out/bin/fido2-keyring-$cmd"
+              done
+            '';
             doCheck = true;
             # Integration tests use fake `bw` / `fido2-keyring-get` / wrapped
             # tool scripts and a local fake OpenBao HTTP server.

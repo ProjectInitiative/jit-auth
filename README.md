@@ -31,10 +31,25 @@ no network, no Nix required.
 ## Layout (planned)
 
 ```
-src/               binary modules (config, session, broker, bitwarden, openbao, keyring, ls)
+src/               binary modules (config, fido2_keyring, session, broker, bitwarden, openbao, keyring, ls)
+src/bin/           companion `fido2-keyring` binary
 docs/SPEC.md       technical specification
-tests/             unit + integration tests (session, broker, backends, config, cli)
+tests/             unit + integration tests (session, broker, backends, config, cli, fido2_keyring)
 ```
+
+## Companion binary: `fido2-keyring`
+
+`jit-auth` ships a companion `fido2-keyring` binary (zero extra crates) that is
+100% format- and CLI-compatible with the bash `fido2-keyring` implementation:
+
+- Standard `passage` layout: `~/.passage/identities`,
+  `~/.passage/store/.age-recipients`, and `*.age` entries (respects
+  `PASSAGE_DIR`, `PASSAGE_STORE_DIR`, and `PASSAGE_IDENTITIES_FILE`).
+- Callable as either `fido2-keyring <cmd>` or via `fido2-keyring-<cmd>`
+  symlinks (`init`, `add`, `rm`, `ls`, `set`, `get`, `reencrypt`), which the
+  Nix package installs alongside `jit-auth`.
+- Supports `set` modes `--lines`, `--bw-apikey`, `--bao-approle`, and
+  `--infisical-auth` (or piped stdin).
 
 ## Roadmap
 

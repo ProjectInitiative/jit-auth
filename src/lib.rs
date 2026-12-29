@@ -4,6 +4,7 @@
 pub mod bitwarden;
 pub mod broker;
 pub mod config;
+pub mod fido2_keyring;
 pub mod infisical;
 pub mod keyring;
 pub mod lease;
