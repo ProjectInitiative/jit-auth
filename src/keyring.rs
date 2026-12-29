@@ -200,17 +200,57 @@ pub fn parse_openbao(raw: &str, default_mount: &str) -> Option<OpenbaoAuth> {
     }
 }
 
+/// Infisical auth material parsed from the keyring helper.
+#[derive(Debug)]
+pub enum InfisicalAuth {
+    UniversalAuth {
+        client_id: SecretString,
+        client_secret: SecretString,
+    },
+    Token(SecretString),
+}
+
+/// Parse Infisical formats:
+/// - `universal-auth` / `universal_auth`: l1=kind, l2=client_id, l3=client_secret.
+/// - `token`: l1=token, l2=token.
+/// - raw single line: l1=token.
+pub fn parse_infisical(raw: &str) -> Option<InfisicalAuth> {
+    let l = lines(raw);
+    let l1 = l[0].as_str();
+    let l2 = l[1].as_str();
+    let l3 = l[2].as_str();
+    match l1 {
+        "universal-auth" | "universal_auth" => {
+            if l2.is_empty() || l3.is_empty() {
+                return None;
+            }
+            Some(InfisicalAuth::UniversalAuth {
+                client_id: secret_string(l2.to_string()),
+                client_secret: secret_string(l3.to_string()),
+            })
+        }
+        "token" => {
+            if l2.is_empty() {
+                return None;
+            }
+            Some(InfisicalAuth::Token(secret_string(l2.to_string())))
+        }
+        "" => None,
+        other => Some(InfisicalAuth::Token(secret_string(other.to_string()))),
+    }
+}
+
 /// Interactive hidden token prompt. Reads hidden from `/dev/tty` when stderr
 /// is a tty and `/dev/tty` is readable, otherwise reads a line from stdin
 /// (tests / piped input).
-pub fn prompt_openbao_token() -> Result<SecretString> {
+fn prompt_secret_token(label: &str) -> Result<SecretString> {
     let tty_available = unsafe { libc::isatty(libc::STDERR_FILENO) == 1 }
         && std::fs::OpenOptions::new()
             .read(true)
             .open("/dev/tty")
             .is_ok();
     let token = if tty_available {
-        eprint!("OpenBao token (hidden): ");
+        eprint!("{label} token (hidden): ");
         let cfg = rpassword::ConfigBuilder::new()
             .input_file_path("/dev/tty")
             .output_discard()
@@ -225,11 +265,21 @@ pub fn prompt_openbao_token() -> Result<SecretString> {
     };
     let mut trimmed = token.trim_end_matches(['\r', '\n']).to_string();
     if trimmed.is_empty() {
-        bail!("no OpenBao token provided");
+        bail!("no {label} token provided");
     }
     let out = secret_string(trimmed.clone());
     trimmed.zeroize();
     Ok(out)
+}
+
+/// Interactive hidden token prompt for OpenBao.
+pub fn prompt_openbao_token() -> Result<SecretString> {
+    prompt_secret_token("OpenBao")
+}
+
+/// Interactive hidden token prompt for Infisical.
+pub fn prompt_infisical_token() -> Result<SecretString> {
+    prompt_secret_token("Infisical")
 }
 
 #[cfg(test)]
@@ -290,5 +340,30 @@ mod tests {
             parse_openbao("raw-token", "").unwrap(),
             OpenbaoAuth::Token(t) if t.as_str() == "raw-token"
         ));
+    }
+
+    #[test]
+    fn parse_infisical_forms() {
+        assert!(matches!(
+            parse_infisical("universal-auth\nid\nsecret").unwrap(),
+            InfisicalAuth::UniversalAuth { client_id, client_secret }
+                if client_id.as_str() == "id" && client_secret.as_str() == "secret"
+        ));
+        assert!(matches!(
+            parse_infisical("universal_auth\nid\nsecret").unwrap(),
+            InfisicalAuth::UniversalAuth { client_id, client_secret }
+                if client_id.as_str() == "id" && client_secret.as_str() == "secret"
+        ));
+        assert!(parse_infisical("universal-auth\nonly-id").is_none());
+        assert!(matches!(
+            parse_infisical("token\nabc").unwrap(),
+            InfisicalAuth::Token(t) if t.as_str() == "abc"
+        ));
+        assert!(parse_infisical("token\n").is_none());
+        assert!(matches!(
+            parse_infisical("raw-token").unwrap(),
+            InfisicalAuth::Token(t) if t.as_str() == "raw-token"
+        ));
+        assert!(parse_infisical("").is_none());
     }
 }

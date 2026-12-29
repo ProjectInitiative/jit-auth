@@ -1,9 +1,10 @@
 //! jit-auth library crate: temporary authenticated development shells backed
-//! by Bitwarden and OpenBao.
+//! by Bitwarden, OpenBao, and Infisical.
 
 pub mod bitwarden;
 pub mod broker;
 pub mod config;
+pub mod infisical;
 pub mod keyring;
 pub mod lease;
 pub mod ls;

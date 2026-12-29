@@ -87,6 +87,25 @@ fn source_status(cfg: &Config, app: &AppConfig) -> String {
                 format!("{}#{}", slot.path, slot.field)
             }
             SlotSource::OpenbaoSelf => "openbao_self".to_string(),
+            SlotSource::Infisical => {
+                if slot.field.is_empty()
+                    || slot.field == "REPLACE-ME"
+                    || slot.path == "REPLACE-ME"
+                    || cfg.backend.infisical.workspace_id.is_empty()
+                    || cfg.backend.infisical.workspace_id == "REPLACE-ME"
+                    || cfg.backend.infisical.environment.is_empty()
+                    || cfg.backend.infisical.environment == "REPLACE-ME"
+                {
+                    unconfigured = true;
+                }
+                let path = if slot.path.is_empty() {
+                    &cfg.backend.infisical.secret_path
+                } else {
+                    &slot.path
+                };
+                format!("infisical:{}#{}", path, slot.field)
+            }
+            SlotSource::InfisicalSelf => "infisical_self".to_string(),
         };
         if !desc.is_empty() {
             items.insert(desc);

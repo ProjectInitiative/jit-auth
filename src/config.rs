@@ -16,6 +16,9 @@ pub enum SlotSource {
     Openbao,
     #[serde(rename = "openbao_self")]
     OpenbaoSelf,
+    Infisical,
+    #[serde(rename = "infisical_self")]
+    InfisicalSelf,
 }
 impl SlotSource {
     pub fn as_str(self) -> &'static str {
@@ -23,6 +26,8 @@ impl SlotSource {
             SlotSource::Bitwarden => "bitwarden",
             SlotSource::Openbao => "openbao",
             SlotSource::OpenbaoSelf => "openbao_self",
+            SlotSource::Infisical => "infisical",
+            SlotSource::InfisicalSelf => "infisical_self",
         }
     }
 }
@@ -93,12 +98,40 @@ impl Default for OpenbaoConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InfisicalConfig {
+    pub addr: String,
+    pub workspace_id: String,
+    pub environment: String,
+    pub secret_path: String,
+    pub keyring_enable: bool,
+    pub keyring_entry: String,
+    pub keyring_get_bin: String,
+}
+
+impl Default for InfisicalConfig {
+    fn default() -> Self {
+        InfisicalConfig {
+            addr: "https://app.infisical.com".to_string(),
+            workspace_id: String::new(),
+            environment: String::new(),
+            secret_path: "/".to_string(),
+            keyring_enable: false,
+            keyring_entry: "infisical/credentials".to_string(),
+            keyring_get_bin: "fido2-keyring-get".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BackendConfig {
     #[serde(default)]
     pub bitwarden: BitwardenConfig,
     #[serde(default)]
     pub openbao: OpenbaoConfig,
+    #[serde(default)]
+    pub infisical: InfisicalConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -251,6 +284,41 @@ fn validate_slots(cfg: &Config) -> Result<()> {
                     bail!("slot '{}' (openbao_self) does not support writeback", name);
                 }
             }
+            SlotSource::Infisical => {
+                if slot.field.is_empty() || slot.field == "REPLACE-ME" {
+                    bail!(
+                        "slot '{}' missing Infisical secret name (set 'field')",
+                        name
+                    );
+                }
+                if slot.path == "REPLACE-ME" {
+                    bail!("slot '{}' has placeholder Infisical secret path", name);
+                }
+                if cfg.backend.infisical.workspace_id.is_empty()
+                    || cfg.backend.infisical.workspace_id == "REPLACE-ME"
+                {
+                    bail!(
+                        "backend.infisical.workspace_id is not set (required for slot '{}')",
+                        name
+                    );
+                }
+                if cfg.backend.infisical.environment.is_empty()
+                    || cfg.backend.infisical.environment == "REPLACE-ME"
+                {
+                    bail!(
+                        "backend.infisical.environment is not set (required for slot '{}')",
+                        name
+                    );
+                }
+            }
+            SlotSource::InfisicalSelf => {
+                if slot.writeback {
+                    bail!(
+                        "slot '{}' (infisical_self) does not support writeback",
+                        name
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -265,11 +333,20 @@ fn validate_backends(cfg: &Config) -> Result<()> {
         .slots
         .values()
         .any(|s| matches!(s.source, SlotSource::Openbao | SlotSource::OpenbaoSelf));
+    let has_infisical = cfg
+        .slots
+        .values()
+        .any(|s| matches!(s.source, SlotSource::Infisical | SlotSource::InfisicalSelf));
     if has_bw && cfg.backend.bitwarden.bw_bin.is_empty() {
         bail!("backend.bitwarden.bw_bin is empty");
     }
     if has_bao && cfg.backend.openbao.addr.is_empty() {
         bail!("backend.openbao.addr is not set (required for OpenBao slots)");
+    }
+    if has_infisical
+        && (cfg.backend.infisical.addr.is_empty() || cfg.backend.infisical.addr == "REPLACE-ME")
+    {
+        bail!("backend.infisical.addr is not set (required for Infisical slots)");
     }
     Ok(())
 }
@@ -648,5 +725,71 @@ mod tests {
         check_required_env(&req, &static_env, &|_| None).unwrap();
         let req2 = vec!["MISSING".to_string()];
         assert!(check_required_env(&req2, &static_env, &|_| None).is_err());
+    }
+
+    #[test]
+    fn infisical_defaults_and_validation() {
+        let cfg = parse(
+            r#"
+            [backend.infisical]
+            workspace_id = "ws-1"
+            environment = "prod"
+
+            [slots.k8s]
+            source = "infisical"
+            field = "KUBECONFIG"
+            "#,
+        );
+        assert_eq!(cfg.backend.infisical.addr, "https://app.infisical.com");
+        assert_eq!(cfg.backend.infisical.secret_path, "/");
+        assert_eq!(cfg.backend.infisical.keyring_entry, "infisical/credentials");
+        validate(&cfg, &[]).unwrap();
+
+        let missing_field = parse(
+            r#"
+            [backend.infisical]
+            workspace_id = "ws-1"
+            environment = "prod"
+
+            [slots.k8s]
+            source = "infisical"
+            "#,
+        );
+        assert!(validate_slots(&missing_field).is_err());
+
+        let missing_ws = parse(
+            r#"
+            [backend.infisical]
+            environment = "prod"
+
+            [slots.k8s]
+            source = "infisical"
+            field = "KUBECONFIG"
+            "#,
+        );
+        assert!(validate_slots(&missing_ws).is_err());
+
+        let replace_me = parse(
+            r#"
+            [backend.infisical]
+            workspace_id = "REPLACE-ME"
+            environment = "prod"
+
+            [slots.k8s]
+            source = "infisical"
+            field = "KUBECONFIG"
+            "#,
+        );
+        assert!(validate_slots(&replace_me).is_err());
+
+        let self_writeback = parse(
+            r#"
+            [slots.inf]
+            source = "infisical_self"
+            writeback = true
+            "#,
+        );
+        let err = validate_slots(&self_writeback).unwrap_err();
+        assert!(err.to_string().contains("does not support writeback"));
     }
 }

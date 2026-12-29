@@ -32,6 +32,8 @@ let
           "bitwarden"
           "openbao"
           "openbao_self"
+          "infisical"
+          "infisical_self"
         ];
         description = "Backend source for this slot.";
       };
@@ -43,17 +45,17 @@ let
       path = mkOption {
         type = types.str;
         default = "";
-        description = "OpenBao KV path (openbao source).";
+        description = "OpenBao KV path (openbao source) or Infisical secretPath override (infisical source).";
       };
       field = mkOption {
         type = types.str;
         default = "";
-        description = "OpenBao KV field (openbao source).";
+        description = "OpenBao KV field (openbao source) or Infisical secret name (infisical source).";
       };
       writeback = mkOption {
         type = types.bool;
         default = false;
-        description = "Persist modified non-empty slot content on session exit. Rejected for openbao_self.";
+        description = "Persist modified non-empty slot content on session exit. Rejected for openbao_self and infisical_self.";
       };
     };
   };
@@ -130,6 +132,9 @@ let
   hasOpenbaoSlots = lib.any (slot: slot.source == "openbao" || slot.source == "openbao_self") (
     lib.attrValues cfg.slots
   );
+  hasInfisicalSlots = lib.any (slot: slot.source == "infisical" || slot.source == "infisical_self") (
+    lib.attrValues cfg.slots
+  );
 
   bitwardenConfigured =
     hasBitwardenSlots
@@ -149,6 +154,16 @@ let
     || cfg.backend.openbao.keyring_get_bin != "fido2-keyring-get"
     || cfg.backend.openbao.auth_mount != ""
     || !cfg.backend.openbao.revoke_on_exit;
+
+  infisicalConfigured =
+    hasInfisicalSlots
+    || cfg.backend.infisical.addr != "https://app.infisical.com"
+    || cfg.backend.infisical.workspace_id != ""
+    || cfg.backend.infisical.environment != ""
+    || cfg.backend.infisical.secret_path != "/"
+    || cfg.backend.infisical.keyring_enable
+    || cfg.backend.infisical.keyring_entry != "infisical/credentials"
+    || cfg.backend.infisical.keyring_get_bin != "fido2-keyring-get";
 
   configValue = prune {
     session = {
@@ -174,6 +189,17 @@ let
           keyring_get_bin
           auth_mount
           revoke_on_exit
+          ;
+      };
+      infisical = lib.optionalAttrs infisicalConfigured {
+        inherit (cfg.backend.infisical)
+          addr
+          workspace_id
+          environment
+          secret_path
+          keyring_enable
+          keyring_entry
+          keyring_get_bin
           ;
       };
     };
@@ -300,6 +326,44 @@ in
         type = types.bool;
         default = true;
         description = "Revoke minted OpenBao tokens after writebacks and broker shutdown.";
+      };
+    };
+
+    backend.infisical = {
+      addr = mkOption {
+        type = types.str;
+        default = "https://app.infisical.com";
+        description = "Infisical base URL (default https://app.infisical.com).";
+      };
+      workspace_id = mkOption {
+        type = types.str;
+        default = "";
+        description = "Infisical project/workspace ID.";
+      };
+      environment = mkOption {
+        type = types.str;
+        default = "";
+        description = "Infisical environment slug (e.g. prod, dev).";
+      };
+      secret_path = mkOption {
+        type = types.str;
+        default = "/";
+        description = "Default Infisical secret path.";
+      };
+      keyring_enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Read Infisical credentials from the external keyring helper.";
+      };
+      keyring_entry = mkOption {
+        type = types.str;
+        default = "infisical/credentials";
+        description = "Keyring entry holding Infisical auth material.";
+      };
+      keyring_get_bin = mkOption {
+        type = types.str;
+        default = "fido2-keyring-get";
+        description = "External keyring helper executable (decoupled; not provided by this module).";
       };
     };
 

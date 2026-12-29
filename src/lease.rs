@@ -8,6 +8,7 @@
 use crate::bitwarden::Bitwarden;
 use crate::broker;
 use crate::config::{BitwardenConfig, SlotSource};
+use crate::infisical::InfisicalClient;
 use crate::openbao::OpenbaoClient;
 use crate::secret::secret_string;
 use crate::session::{
@@ -155,6 +156,22 @@ impl Drop for OpenbaoInit {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct InfisicalInit {
+    addr: String,
+    workspace_id: String,
+    environment: String,
+    secret_path: String,
+    token: String,
+    minted: bool,
+}
+
+impl Drop for InfisicalInit {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 /// Pipe-transferred bootstrap payload for `jit-auth lease-daemon`.
 #[derive(Debug, Serialize, Deserialize)]
 struct DaemonInit {
@@ -171,6 +188,7 @@ struct DaemonInit {
     writebacks: Vec<WritebackSpec>,
     bw_init: Option<BitwardenInit>,
     bao_init: Option<OpenbaoInit>,
+    infisical_init: Option<InfisicalInit>,
 }
 
 impl Drop for DaemonInit {
@@ -418,6 +436,7 @@ pub fn start(name: &str, apps: &[String], opts: &StartOptions) -> Result<()> {
         writebacks,
         bitwarden,
         openbao,
+        infisical,
     } = prepared;
 
     let runtime_base = resolve_runtime_base(&cfg)?;
@@ -457,6 +476,14 @@ pub fn start(name: &str, apps: &[String], opts: &StartOptions) -> Result<()> {
         minted: bao.minted(),
         revoke_on_exit: cfg.backend.openbao.revoke_on_exit,
     });
+    let infisical_init = infisical.as_ref().map(|inf| InfisicalInit {
+        addr: inf.addr().to_string(),
+        workspace_id: inf.workspace_id().to_string(),
+        environment: inf.environment().to_string(),
+        secret_path: inf.secret_path().to_string(),
+        token: inf.token().to_string(),
+        minted: inf.minted(),
+    });
     let slots: BTreeMap<String, String> = slot_contents
         .iter()
         .map(|(k, v)| (k.clone(), v.as_str().to_string()))
@@ -486,6 +513,7 @@ pub fn start(name: &str, apps: &[String], opts: &StartOptions) -> Result<()> {
         writebacks: writebacks.iter().map(WritebackSpec::from).collect(),
         bw_init,
         bao_init,
+        infisical_init,
     };
 
     // Serialize before spawning, then drop plaintext copies in the parent.
@@ -494,6 +522,7 @@ pub fn start(name: &str, apps: &[String], opts: &StartOptions) -> Result<()> {
     drop(slot_contents);
     drop(bitwarden);
     drop(openbao);
+    drop(infisical);
     drop(cap);
 
     let exe = env::current_exe().context("cannot determine jit-auth executable path")?;
@@ -832,6 +861,7 @@ struct LeaseCleanupState {
     writebacks: Vec<Writeback>,
     bitwarden: Option<Bitwarden>,
     openbao: Option<OpenbaoClient>,
+    infisical: Option<InfisicalClient>,
     revoke_on_exit: bool,
     exe: PathBuf,
     cap: Option<Zeroizing<String>>,
@@ -852,6 +882,7 @@ impl LeaseCleanupState {
             &self.writebacks,
             self.bitwarden.as_ref(),
             self.openbao.as_ref(),
+            self.infisical.as_ref(),
             cap_env_val,
         );
 
@@ -978,6 +1009,17 @@ fn run_daemon(init_fd: RawFd, status_slot: &mut Option<fs::File>) -> Result<()> 
         }
         None => (None, false),
     };
+    let infisical = match init.infisical_init.take() {
+        Some(mut inf) => Some(InfisicalClient::from_parts(
+            &inf.addr,
+            &inf.workspace_id,
+            &inf.environment,
+            &inf.secret_path,
+            secret_string(std::mem::take(&mut inf.token)),
+            inf.minted,
+        )?),
+        None => None,
+    };
     let cap = init.cap.take().map(Zeroizing::new);
     let writebacks: Vec<Writeback> = init.writebacks.drain(..).map(Writeback::from).collect();
 
@@ -990,6 +1032,7 @@ fn run_daemon(init_fd: RawFd, status_slot: &mut Option<fs::File>) -> Result<()> 
         writebacks,
         bitwarden,
         openbao,
+        infisical,
         revoke_on_exit,
         exe: exe.clone(),
         cap: cap.clone(),

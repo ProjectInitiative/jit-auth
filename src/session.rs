@@ -3,7 +3,7 @@
 //!
 //! Lifecycle (SPEC §7):
 //! 1. Load config, resolve/dedupe apps, validate, check `required_env`.
-//! 2. Lazily authenticate only the needed backends (Bitwarden / OpenBao).
+//! 2. Lazily authenticate only the needed backends (Bitwarden / OpenBao / Infisical).
 //! 3. Fetch each slot once into `Zeroizing` buffers; record initial SHA-256
 //!    for writeback slots.
 //! 4. Create the runtime dir + lifecycle FIFO, spawn one `serve` broker per
@@ -18,6 +18,7 @@ use crate::config::{
     self, load_config, resolve_config_path, resolve_session, validate, validate_wrappers,
     ResolvedSession, SlotSource,
 };
+use crate::infisical::{self, InfisicalClient};
 use crate::openbao::{self, OpenbaoClient};
 use crate::secret::{secret_string, sha256_hex, strip_trailing_newlines, SecretString};
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,6 +45,7 @@ pub(crate) const FORBIDDEN_ENV: &[&str] = &[
     "BW_SESSION",
     "BAO_TOKEN",
     "BAO_SESSION_TOKEN",
+    "INFISICAL_TOKEN",
     "BW_PASSWORD",
     "BW_CLIENTID",
     "BW_CLIENTSECRET",
@@ -79,6 +81,7 @@ pub(crate) struct PreparedSession {
     pub(crate) writebacks: Vec<Writeback>,
     pub(crate) bitwarden: Option<Bitwarden>,
     pub(crate) openbao: Option<OpenbaoClient>,
+    pub(crate) infisical: Option<InfisicalClient>,
 }
 
 /// State needed by the once-only cleanup routine.
@@ -91,6 +94,7 @@ struct CleanupState {
     writebacks: Vec<Writeback>,
     bitwarden: Option<Bitwarden>,
     openbao: Option<OpenbaoClient>,
+    infisical: Option<InfisicalClient>,
     revoke_on_exit: bool,
     exe: PathBuf,
 }
@@ -110,6 +114,7 @@ impl CleanupState {
             &self.writebacks,
             self.bitwarden.as_ref(),
             self.openbao.as_ref(),
+            self.infisical.as_ref(),
             None,
         );
 
@@ -145,6 +150,7 @@ pub(crate) fn run_writebacks(
     writebacks: &[Writeback],
     bitwarden: Option<&Bitwarden>,
     openbao: Option<&OpenbaoClient>,
+    infisical: Option<&InfisicalClient>,
     cap_env_val: Option<(&str, &str)>,
 ) {
     if writebacks.is_empty() {
@@ -228,7 +234,26 @@ pub(crate) fn run_writebacks(
                 };
                 bw.write_notes(&wb.item, &new_val);
             }
-            SlotSource::OpenbaoSelf => {}
+            SlotSource::OpenbaoSelf | SlotSource::InfisicalSelf => {}
+            SlotSource::Infisical => {
+                let Some(inf) = infisical else {
+                    eprintln!(
+                        "⚠️  writeback: no Infisical token available for slot '{}'",
+                        wb.slot
+                    );
+                    continue;
+                };
+                match inf.write_secret(&wb.field, &wb.path, &new_val) {
+                    Ok(()) => eprintln!(
+                        "💾 writeback: updated slot '{}' in Infisical ({}#{})",
+                        wb.slot, wb.path, wb.field
+                    ),
+                    Err(_) => eprintln!(
+                        "⚠️  writeback: Infisical update failed for slot '{}' ({}#{}) — remote left unchanged",
+                        wb.slot, wb.path, wb.field
+                    ),
+                }
+            }
         }
     }
 }
@@ -300,6 +325,10 @@ pub(crate) fn prepare_session(
         .slots
         .values()
         .any(|s| matches!(s.source, SlotSource::Openbao | SlotSource::OpenbaoSelf));
+    let need_infisical = session
+        .slots
+        .values()
+        .any(|s| matches!(s.source, SlotSource::Infisical | SlotSource::InfisicalSelf));
 
     let mut bw: Option<Bitwarden> = None;
     if need_bw {
@@ -322,6 +351,12 @@ pub(crate) fn prepare_session(
     if need_bao {
         println!("🔐 Authenticating to OpenBao...");
         bao = Some(openbao::authenticate(&cfg.backend.openbao)?);
+    }
+
+    let mut inf: Option<InfisicalClient> = None;
+    if need_infisical {
+        println!("🔐 Authenticating to Infisical...");
+        inf = Some(infisical::authenticate(&cfg.backend.infisical)?);
     }
 
     // ── Fetch each slot once into Zeroizing buffers ───────────────────────
@@ -370,6 +405,32 @@ pub(crate) fn prepare_session(
                     .ok_or_else(|| anyhow!("OpenBao backend not authenticated"))?;
                 secret_string(client.token().to_string())
             }
+            SlotSource::Infisical => {
+                let client = inf
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Infisical backend not authenticated"))?;
+                let sp = if slot.path.is_empty() {
+                    &cfg.backend.infisical.secret_path
+                } else {
+                    &slot.path
+                };
+                let value = client.fetch_secret(&slot.field, sp).with_context(|| {
+                    format!(
+                        "failed to retrieve secret '{}' for slot '{}' from Infisical ({})",
+                        slot.field, slot_name, sp
+                    )
+                })?;
+                if value.is_empty() {
+                    bail!("failed to retrieve slot '{slot_name}' from Infisical (empty)");
+                }
+                value
+            }
+            SlotSource::InfisicalSelf => {
+                let client = inf
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Infisical backend not authenticated"))?;
+                secret_string(client.token().to_string())
+            }
         };
 
         if slot.writeback {
@@ -378,11 +439,16 @@ pub(crate) fn prepare_session(
                 .remove(slot_name)
                 .map(|(d, v)| (Some(d), v))
                 .unwrap_or((None, None));
+            let wb_path = if slot.source == SlotSource::Infisical && slot.path.is_empty() {
+                cfg.backend.infisical.secret_path.clone()
+            } else {
+                slot.path.clone()
+            };
             writebacks.push(Writeback {
                 slot: slot_name.clone(),
                 source: slot.source,
                 item: slot.item.clone(),
-                path: slot.path.clone(),
+                path: wb_path,
                 field: slot.field.clone(),
                 init_hash,
                 bao_data,
@@ -400,6 +466,7 @@ pub(crate) fn prepare_session(
         writebacks,
         bitwarden: bw,
         openbao: bao,
+        infisical: inf,
     })
 }
 
@@ -459,6 +526,7 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         writebacks,
         bitwarden: bw,
         openbao: bao,
+        infisical: inf,
     } = prepared;
 
     // ── Runtime dir + lifecycle FIFO ──────────────────────────────────────
@@ -488,6 +556,7 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         writebacks,
         bitwarden: bw,
         openbao: bao,
+        infisical: inf,
         revoke_on_exit: cfg.backend.openbao.revoke_on_exit,
         exe: exe.clone(),
     });
