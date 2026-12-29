@@ -28,6 +28,29 @@ Integration tests use an in-process fake OpenBao HTTP server plus temporary fake
 `bw` / `fido2-keyring-get` scripts and fake wrapped tools — no real credentials,
 no network, no Nix required.
 
+## Ad-hoc commands
+
+Fetch a single secret to stdout or run a one-off command / instant shell without
+defining `[slots]` or `[apps]`:
+
+```sh
+# Print a secret (raw bytes, no extra trailing newline)
+jit-auth get bao:k8s/data/kubeconfig#kubeconfig
+jit-auth get bao-self
+jit-auth get bw:my-k8s-item
+jit-auth get infisical:/prod#API_KEY
+jit-auth get infisical-self
+
+# Inject literal env vars (--env) and anonymous memfd paths (--fd)
+jit-auth exec \
+  --env BAO_TOKEN=bao-self \
+  --fd KUBECONFIG=bao:k8s/data/kubeconfig#kubeconfig \
+  -- kubectl get pods
+
+# Instant ad-hoc shell with secrets scrubbed on exit
+jit-auth exec --fd KUBECONFIG=bao:k8s/data/kubeconfig#kubeconfig -- "$SHELL"
+```
+
 ## Layout (planned)
 
 ```

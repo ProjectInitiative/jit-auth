@@ -31,6 +31,41 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         shell: Option<String>,
     },
+    /// Fetch a single secret and write it to stdout
+    Get {
+        /// Secret spec (bw:<item>, bao:<path>#<field>, bao-self, infisical:[<path>#]<name>, infisical-self)
+        #[arg(value_name = "SPEC")]
+        spec: String,
+        /// Force `bw sync` before fetching Bitwarden secrets
+        #[arg(long)]
+        sync: bool,
+        /// Override config path
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+    /// Fetch one or more secrets and run a command with them injected
+    Exec {
+        /// Inject secret value as environment variable (repeatable)
+        #[arg(long = "env", value_name = "VAR=SPEC")]
+        env: Vec<String>,
+        /// Inject secret as anonymous memfd path /proc/self/fd/N (repeatable)
+        #[arg(long = "fd", value_name = "VAR=SPEC")]
+        fd: Vec<String>,
+        /// Force `bw sync` before fetching Bitwarden secrets
+        #[arg(long)]
+        sync: bool,
+        /// Override config path
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        #[arg(
+            last = true,
+            required = true,
+            num_args = 1..,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        cmd: Vec<String>,
+    },
     /// List configured apps and one-shot helpers
     Ls {
         /// Override config path
@@ -209,6 +244,29 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
                 shell,
             };
             jit_auth::session::run(&apps, &opts)
+        }
+        Command::Get { spec, sync, config } => {
+            let opts = jit_auth::adhoc::GetOptions {
+                config_path: config,
+                sync,
+            };
+            jit_auth::adhoc::get(&spec, &opts)?;
+            Ok(0)
+        }
+        Command::Exec {
+            env,
+            fd,
+            sync,
+            config,
+            cmd,
+        } => {
+            let opts = jit_auth::adhoc::ExecOptions {
+                env,
+                fd,
+                config_path: config,
+                sync,
+            };
+            jit_auth::adhoc::exec(&opts, &cmd)
         }
         Command::Ls { config } => {
             jit_auth::ls::ls(config.as_deref())?;
