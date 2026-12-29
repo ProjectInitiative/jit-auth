@@ -44,6 +44,8 @@ tests/             unit + integration tests (session, broker, backends, config, 
 4. OpenBao HTTP backend: auth auto-detect, KV v1/v2 reads, CAS writeback, revoke-self ordering.
 5. `run` orchestration, wrappers, lifecycle/cleanup, `<app>-auth` aliases, `ls`.
 6. Full 33-check parity test suite; Nix packaging / flake / CI (separate workers).
+7. Infisical backend (`src/infisical.rs`): Universal Auth via `fido2-keyring-get infisical/credentials` (no resting machine secret), raw secret reads (`GET /api/v3/secrets/raw/<name>`), opt-in `PATCH` writeback, and `infisical_self` token injection.
+8. Leased / shareable scoped sessions (`jit-auth lease start|ls|attach|exec|revoke`): unlock a narrowly scoped project identity once with a TTL, share strictly that scoped credential with spawned shells/AI agents via capability token or `lease exec`, with instant kill-switch revocation.
 
 ## Non-goals
 
