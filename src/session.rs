@@ -40,7 +40,7 @@ use zeroize::Zeroizing;
 
 /// Credential environment variables that must never reach the session shell
 /// or its children.
-const FORBIDDEN_ENV: &[&str] = &[
+pub(crate) const FORBIDDEN_ENV: &[&str] = &[
     "BW_SESSION",
     "BAO_TOKEN",
     "BAO_SESSION_TOKEN",
@@ -58,15 +58,27 @@ pub struct RunOptions {
 }
 
 /// Metadata needed to write a slot back on session exit.
-struct Writeback {
-    slot: String,
-    source: SlotSource,
-    item: String,
-    path: String,
-    field: String,
-    init_hash: String,
-    bao_data: Option<Map<String, Value>>,
-    bao_version: Option<u64>,
+#[derive(Debug, Clone)]
+pub(crate) struct Writeback {
+    pub(crate) slot: String,
+    pub(crate) source: SlotSource,
+    pub(crate) item: String,
+    pub(crate) path: String,
+    pub(crate) field: String,
+    pub(crate) init_hash: String,
+    pub(crate) bao_data: Option<Map<String, Value>>,
+    pub(crate) bao_version: Option<u64>,
+}
+
+/// Authenticated backends and fetched slot contents ready to hand off to
+/// brokers (either in-process for `run` or via pipe for `lease start`).
+pub(crate) struct PreparedSession {
+    pub(crate) cfg: config::Config,
+    pub(crate) session: ResolvedSession,
+    pub(crate) slot_contents: BTreeMap<String, SecretString>,
+    pub(crate) writebacks: Vec<Writeback>,
+    pub(crate) bitwarden: Option<Bitwarden>,
+    pub(crate) openbao: Option<OpenbaoClient>,
 }
 
 /// State needed by the once-only cleanup routine.
@@ -92,7 +104,14 @@ impl CleanupState {
 
         // Writebacks run BEFORE brokers stop (memfds must be readable) and
         // BEFORE the minted OpenBao token is revoked.
-        self.run_writebacks();
+        run_writebacks(
+            &self.exe,
+            &self.sockets,
+            &self.writebacks,
+            self.bitwarden.as_ref(),
+            self.openbao.as_ref(),
+            None,
+        );
 
         // Brokers die first so nothing can serve credentials afterwards;
         // their memfds — the only copies of the configs — close with them.
@@ -117,91 +136,99 @@ impl CleanupState {
             }
         }
     }
+}
 
-    fn run_writebacks(&self) {
-        if self.writebacks.is_empty() {
-            return;
+/// Run opt-in writebacks for any modified slots before brokers are stopped.
+pub(crate) fn run_writebacks(
+    exe: &Path,
+    sockets: &BTreeMap<String, PathBuf>,
+    writebacks: &[Writeback],
+    bitwarden: Option<&Bitwarden>,
+    openbao: Option<&OpenbaoClient>,
+    cap_env_val: Option<(&str, &str)>,
+) {
+    if writebacks.is_empty() {
+        return;
+    }
+    for wb in writebacks {
+        let Some(socket) = sockets.get(&wb.slot) else {
+            continue;
+        };
+        if !socket.exists() {
+            continue;
         }
-        for wb in &self.writebacks {
-            let Some(socket) = self.sockets.get(&wb.slot) else {
-                continue;
-            };
-            if !socket.exists() {
-                continue;
-            }
-            let raw = match dump_socket(&self.exe, socket) {
-                Ok(v) => Zeroizing::new(v),
-                Err(_) => {
-                    eprintln!(
-                        "⚠️  writeback: failed to read final state for slot '{}'",
-                        wb.slot
-                    );
-                    continue;
-                }
-            };
-            // Mirror shell `$(...)` / the reference broker: strip trailing \n.
-            let mut end = raw.len();
-            while end > 0 && raw[end - 1] == b'\n' {
-                end -= 1;
-            }
-            let bytes = &raw[..end];
-            if bytes.is_empty() {
+        let raw = match dump_socket(exe, socket, cap_env_val) {
+            Ok(v) => Zeroizing::new(v),
+            Err(_) => {
                 eprintln!(
-                    "⚠️  writeback: refusing to persist empty content for slot '{}'",
+                    "⚠️  writeback: failed to read final state for slot '{}'",
                     wb.slot
                 );
                 continue;
             }
-            let new_hash = sha256_hex(bytes);
-            if new_hash == wb.init_hash {
-                continue;
-            }
-            let new_val = Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
-            match wb.source {
-                SlotSource::Openbao => {
-                    let Some(bao) = &self.openbao else {
+        };
+        // Mirror shell `$(...)` / the reference broker: strip trailing \n.
+        let mut end = raw.len();
+        while end > 0 && raw[end - 1] == b'\n' {
+            end -= 1;
+        }
+        let bytes = &raw[..end];
+        if bytes.is_empty() {
+            eprintln!(
+                "⚠️  writeback: refusing to persist empty content for slot '{}'",
+                wb.slot
+            );
+            continue;
+        }
+        let new_hash = sha256_hex(bytes);
+        if new_hash == wb.init_hash {
+            continue;
+        }
+        let new_val = Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
+        match wb.source {
+            SlotSource::Openbao => {
+                let Some(bao) = openbao else {
+                    eprintln!(
+                        "⚠️  writeback: no OpenBao token available for slot '{}'",
+                        wb.slot
+                    );
+                    continue;
+                };
+                let data = wb.bao_data.clone().unwrap_or_default();
+                match bao.write_field(&wb.path, &wb.field, &new_val, &data, wb.bao_version) {
+                    Ok(()) => match wb.bao_version {
+                        Some(ver) => eprintln!(
+                            "💾 writeback: updated slot '{}' in OpenBao ({}, cas={})",
+                            wb.slot, wb.path, ver
+                        ),
+                        None => eprintln!(
+                            "💾 writeback: updated slot '{}' in OpenBao ({})",
+                            wb.slot, wb.path
+                        ),
+                    },
+                    Err(_) => {
+                        let cas = wb
+                            .bao_version
+                            .map(|v| format!(", cas={v}"))
+                            .unwrap_or_default();
                         eprintln!(
-                            "⚠️  writeback: no OpenBao token available for slot '{}'",
-                            wb.slot
+                            "⚠️  writeback: OpenBao update failed for slot '{}' ({}{}) — remote left unchanged",
+                            wb.slot, wb.path, cas
                         );
-                        continue;
-                    };
-                    let data = wb.bao_data.clone().unwrap_or_default();
-                    match bao.write_field(&wb.path, &wb.field, &new_val, &data, wb.bao_version) {
-                        Ok(()) => match wb.bao_version {
-                            Some(ver) => eprintln!(
-                                "💾 writeback: updated slot '{}' in OpenBao ({}, cas={})",
-                                wb.slot, wb.path, ver
-                            ),
-                            None => eprintln!(
-                                "💾 writeback: updated slot '{}' in OpenBao ({})",
-                                wb.slot, wb.path
-                            ),
-                        },
-                        Err(_) => {
-                            let cas = wb
-                                .bao_version
-                                .map(|v| format!(", cas={v}"))
-                                .unwrap_or_default();
-                            eprintln!(
-                                "⚠️  writeback: OpenBao update failed for slot '{}' ({}{}) — remote left unchanged",
-                                wb.slot, wb.path, cas
-                            );
-                        }
                     }
                 }
-                SlotSource::Bitwarden => {
-                    let Some(bw) = &self.bitwarden else {
-                        eprintln!(
-                            "⚠️  writeback: no Bitwarden session available for slot '{}'",
-                            wb.slot
-                        );
-                        continue;
-                    };
-                    bw.write_notes(&wb.item, &new_val);
-                }
-                SlotSource::OpenbaoSelf => {}
             }
+            SlotSource::Bitwarden => {
+                let Some(bw) = bitwarden else {
+                    eprintln!(
+                        "⚠️  writeback: no Bitwarden session available for slot '{}'",
+                        wb.slot
+                    );
+                    continue;
+                };
+                bw.write_notes(&wb.item, &new_val);
+            }
+            SlotSource::OpenbaoSelf => {}
         }
     }
 }
@@ -248,9 +275,14 @@ fn install_signal_handlers() {
     }
 }
 
-/// Run an authenticated session for `apps`.
-pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
-    let config_path = resolve_config_path(opts.config_path.as_deref())?;
+/// Validate config, lazily authenticate needed backends, and fetch each slot
+/// once into `Zeroizing` buffers.
+pub(crate) fn prepare_session(
+    apps: &[String],
+    config_override: Option<&Path>,
+    sync: bool,
+) -> Result<PreparedSession> {
+    let config_path = resolve_config_path(config_override)?;
     let cfg = load_config(&config_path)?;
     validate(&cfg, apps)?;
     let session = resolve_session(&cfg, apps)?;
@@ -282,7 +314,7 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         bw = Some(Bitwarden::authenticate(
             &cfg.backend.bitwarden,
             first_item,
-            opts.sync,
+            sync,
         )?);
     }
 
@@ -361,14 +393,76 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
         slot_contents.insert(slot_name.clone(), content);
     }
 
-    // ── Runtime dir + lifecycle FIFO ──────────────────────────────────────
-    let runtime_base = cfg
-        .session
+    Ok(PreparedSession {
+        cfg,
+        session,
+        slot_contents,
+        writebacks,
+        bitwarden: bw,
+        openbao: bao,
+    })
+}
+
+pub(crate) fn resolve_runtime_base(cfg: &config::Config) -> Result<String> {
+    cfg.session
         .runtime_dir
         .clone()
         .filter(|s| !s.is_empty())
         .or_else(|| env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()))
-        .ok_or_else(|| anyhow!("XDG_RUNTIME_DIR is not set"))?;
+        .ok_or_else(|| anyhow!("XDG_RUNTIME_DIR is not set"))
+}
+
+pub(crate) fn create_lifecycle_fifo(dir: &Path) -> Result<(PathBuf, OwnedFd)> {
+    let lifecycle_path = dir.join("lifecycle");
+    let cpath = CString::new(lifecycle_path.as_os_str().as_bytes())
+        .context("invalid lifecycle fifo path")?;
+    let _ = fs::remove_file(&lifecycle_path);
+    if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot create lifecycle fifo");
+    }
+    // Parent holds the FIFO open read+write (O_CLOEXEC so children do not
+    // inherit the writer): brokers see EOF when this process exits.
+    let life_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if life_fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot open lifecycle fifo");
+    }
+    Ok((lifecycle_path, unsafe { OwnedFd::from_raw_fd(life_fd) }))
+}
+
+pub(crate) fn wait_for_sockets(sockets: &[PathBuf], brokers: &mut [(String, Child)]) -> Result<()> {
+    for _ in 0..50 {
+        if sockets.iter().all(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false)
+        }) {
+            return Ok(());
+        }
+        let alive = brokers
+            .iter_mut()
+            .any(|(_, child)| matches!(child.try_wait(), Ok(None)));
+        if !alive {
+            bail!("jit-auth helper failed to start");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    bail!("jit-auth helper failed to start")
+}
+
+/// Run an authenticated session for `apps`.
+pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
+    let prepared = prepare_session(apps, opts.config_path.as_deref(), opts.sync)?;
+    let PreparedSession {
+        cfg,
+        session,
+        slot_contents,
+        writebacks,
+        bitwarden: bw,
+        openbao: bao,
+    } = prepared;
+
+    // ── Runtime dir + lifecycle FIFO ──────────────────────────────────────
+    let runtime_base = resolve_runtime_base(&cfg)?;
     let exe = env::current_exe().context("cannot determine jit-auth executable path")?;
     let runtime_dir = PathBuf::from(&runtime_base).join(format!(
         "jit-auth-{}-{}",
@@ -383,20 +477,7 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
     fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("cannot chmod {}", bin_dir.display()))?;
 
-    let lifecycle_path = runtime_dir.join("lifecycle");
-    let cpath = CString::new(lifecycle_path.as_os_str().as_bytes())
-        .context("invalid lifecycle fifo path")?;
-    let _ = fs::remove_file(&lifecycle_path);
-    if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("cannot create lifecycle fifo");
-    }
-    // Parent holds the FIFO open read+write (O_CLOEXEC so the session shell
-    // does not inherit the writer): brokers see EOF when this process exits.
-    let life_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if life_fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("cannot open lifecycle fifo");
-    }
-    let lifecycle = unsafe { OwnedFd::from_raw_fd(life_fd) };
+    let (lifecycle_path, lifecycle) = create_lifecycle_fifo(&runtime_dir)?;
 
     let mut guard = SessionGuard::new(CleanupState {
         done: false,
@@ -415,7 +496,15 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
     let root_pid = std::process::id() as i32;
     for (slot_name, content) in &slot_contents {
         let socket = runtime_dir.join(format!("{slot_name}.sock"));
-        let child = spawn_broker(&exe, &socket, root_pid, &lifecycle_path, content.as_bytes())?;
+        let child = spawn_broker(
+            &exe,
+            &socket,
+            root_pid,
+            &lifecycle_path,
+            content.as_bytes(),
+            None,
+            false,
+        )?;
         let state = guard.state_mut();
         state.brokers.push((slot_name.clone(), child));
         state.sockets.insert(slot_name.clone(), socket);
@@ -423,29 +512,7 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
 
     // Poll for socket readiness (~5s) while ensuring brokers are alive.
     let sockets: Vec<PathBuf> = guard.state_ref().sockets.values().cloned().collect();
-    let mut ready = false;
-    for _ in 0..50 {
-        if sockets.iter().all(|p| {
-            fs::symlink_metadata(p)
-                .map(|m| m.file_type().is_socket())
-                .unwrap_or(false)
-        }) {
-            ready = true;
-            break;
-        }
-        let alive = guard
-            .state_mut()
-            .brokers
-            .iter_mut()
-            .any(|(_, child)| matches!(child.try_wait(), Ok(None)));
-        if !alive {
-            bail!("jit-auth helper failed to start");
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if !ready {
-        bail!("jit-auth helper failed to start");
-    }
+    wait_for_sockets(&sockets, &mut guard.state_mut().brokers)?;
 
     // ── Session-local PATH wrappers (identifiers/store paths only) ────────
     for wrapper in session.wrappers.values() {
@@ -454,7 +521,7 @@ pub fn run(apps: &[String], opts: &RunOptions) -> Result<i32> {
             .sockets
             .get(&wrapper.slot)
             .ok_or_else(|| anyhow!("no broker socket for slot '{}'", wrapper.slot))?;
-        let script = wrapper_script(&exe, socket, wrapper);
+        let script = wrapper_script(&exe, socket, wrapper, None);
         let path = bin_dir.join(&wrapper.name);
         fs::write(&path, script)
             .with_context(|| format!("cannot write wrapper {}", path.display()))?;
@@ -533,17 +600,26 @@ fn build_shell_command(shell: &str, bin_dir: &Path, session: &ResolvedSession) -
     cmd
 }
 
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn wrapper_script(exe: &Path, socket: &Path, wrapper: &config::Wrapper) -> String {
+pub(crate) fn wrapper_script(
+    exe: &Path,
+    socket: &Path,
+    wrapper: &config::Wrapper,
+    cap_env: Option<&str>,
+) -> String {
     let mut line = String::new();
     line.push_str("#!/bin/sh\n");
     line.push_str("exec ");
     line.push_str(&sh_quote(&exe.to_string_lossy()));
     line.push_str(" exec-client --socket ");
     line.push_str(&sh_quote(&socket.to_string_lossy()));
+    if let Some(var) = cap_env {
+        line.push_str(" --cap-env ");
+        line.push_str(&sh_quote(var));
+    }
     for var in &wrapper.env_fd {
         line.push_str(" --env ");
         line.push_str(&sh_quote(var));
@@ -558,14 +634,17 @@ fn wrapper_script(exe: &Path, socket: &Path, wrapper: &config::Wrapper) -> Strin
     line
 }
 
-/// Spawn `serve` with the secret fed over a pipe dup2'd onto fd 3 in the
-/// child. No named file ever holds secret bytes.
-fn spawn_broker(
+/// Spawn `serve` with the secret fed over a pipe dup2'd onto fd 3 (and an
+/// optional capability nonce fed over a pipe dup2'd onto fd 4). No named file
+/// ever holds secret bytes.
+pub(crate) fn spawn_broker(
     exe: &Path,
     socket: &Path,
     root_pid: i32,
     fifo: &Path,
     secret: &[u8],
+    cap: Option<&[u8]>,
+    allow_uid: bool,
 ) -> Result<Child> {
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -573,6 +652,20 @@ fn spawn_broker(
     }
     let read_fd = fds[0];
     let write_fd = fds[1];
+
+    let cap_pipe = if cap.is_some() {
+        let mut cfds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(cfds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(std::io::Error::last_os_error()).context("cannot create cap pipe");
+        }
+        Some((cfds[0], cfds[1]))
+    } else {
+        None
+    };
 
     let stdin_file = fs::File::open(fifo)
         .with_context(|| format!("cannot open lifecycle fifo {}", fifo.display()))?;
@@ -585,17 +678,45 @@ fn spawn_broker(
         .arg(root_pid.to_string())
         .arg("--config-fd")
         .arg("3");
+    if cap_pipe.is_some() {
+        cmd.arg("--cap-fd").arg("4");
+    } else if allow_uid {
+        cmd.arg("--allow-uid");
+    }
     cmd.stdin(Stdio::from(stdin_file));
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::inherit());
+    let cap_read_fd = cap_pipe.map(|(r, _)| r);
     unsafe {
         cmd.pre_exec(move || {
-            if libc::dup2(read_fd, 3) < 0 {
+            let tmp_secret = libc::fcntl(read_fd, libc::F_DUPFD_CLOEXEC, 5);
+            if tmp_secret < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let tmp_cap = if let Some(cr) = cap_read_fd {
+                let c = libc::fcntl(cr, libc::F_DUPFD_CLOEXEC, 5);
+                if c < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Some(c)
+            } else {
+                None
+            };
+            if libc::dup2(tmp_secret, 3) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let flags = libc::fcntl(3, libc::F_GETFD);
             if flags >= 0 {
                 libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
+            if let Some(tc) = tmp_cap {
+                if libc::dup2(tc, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let cflags = libc::fcntl(4, libc::F_GETFD);
+                if cflags >= 0 {
+                    libc::fcntl(4, libc::F_SETFD, cflags & !libc::FD_CLOEXEC);
+                }
             }
             Ok(())
         });
@@ -606,31 +727,48 @@ fn spawn_broker(
             unsafe {
                 libc::close(read_fd);
                 libc::close(write_fd);
+                if let Some((cr, cw)) = cap_pipe {
+                    libc::close(cr);
+                    libc::close(cw);
+                }
             }
             return Err(e).context("cannot spawn jit-auth broker");
         }
     };
-    // Parent closes the read end; the child inherited it on fd 3.
+    // Parent closes read ends; the child inherited them on fd 3 (and fd 4).
     unsafe {
         libc::close(read_fd);
+        if let Some((cr, _)) = cap_pipe {
+            libc::close(cr);
+        }
     }
+    // Feed secret first (matches broker read order: config_fd then cap_fd).
     let mut writer = unsafe { fs::File::from_raw_fd(write_fd) };
     writer
         .write_all(secret)
         .context("cannot send secret to broker")?;
-    // Closing the write end lets the child's config read reach EOF.
     drop(writer);
+    if let (Some(cap_bytes), Some((_, cw))) = (cap, cap_pipe) {
+        let mut cwriter = unsafe { fs::File::from_raw_fd(cw) };
+        cwriter
+            .write_all(cap_bytes)
+            .context("cannot send capability nonce to broker")?;
+        drop(cwriter);
+    }
     Ok(child)
 }
 
-fn dump_socket(exe: &Path, socket: &Path) -> Result<Vec<u8>> {
-    let out = Command::new(exe)
-        .env_clear()
-        .arg("dump")
-        .arg("--socket")
-        .arg(socket)
-        .output()
-        .context("cannot run jit-auth dump")?;
+pub(crate) fn dump_socket(
+    exe: &Path,
+    socket: &Path,
+    cap_env_val: Option<(&str, &str)>,
+) -> Result<Vec<u8>> {
+    let mut cmd = Command::new(exe);
+    cmd.env_clear().arg("dump").arg("--socket").arg(socket);
+    if let Some((var, val)) = cap_env_val {
+        cmd.arg("--cap-env").arg(var).env(var, val);
+    }
+    let out = cmd.output().context("cannot run jit-auth dump")?;
     if !out.status.success() {
         bail!("jit-auth dump failed");
     }

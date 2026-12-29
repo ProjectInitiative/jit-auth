@@ -104,6 +104,27 @@ impl Bitwarden {
         })
     }
 
+    /// Reconstruct an authenticated Bitwarden client from an existing session.
+    pub fn from_parts(cfg: BitwardenConfig, appdata_dir: PathBuf, session: SecretString) -> Self {
+        Bitwarden {
+            cfg,
+            appdata_dir,
+            session,
+        }
+    }
+
+    pub fn config(&self) -> &BitwardenConfig {
+        &self.cfg
+    }
+
+    pub fn appdata_dir(&self) -> &Path {
+        &self.appdata_dir
+    }
+
+    pub fn session(&self) -> &str {
+        self.session.as_str()
+    }
+
     /// Fetch one Bitwarden slot's notes once. Empty output is fatal.
     pub fn fetch_notes(&self, item: &str) -> Result<SecretString> {
         let out = run_bw(

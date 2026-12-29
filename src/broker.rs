@@ -19,10 +19,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum secret size accepted from the config pipe.
 pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum capability nonce size accepted from the cap pipe.
+pub const MAX_CAP_BYTES: usize = 4096;
 
 /// Maximum hops when walking `/proc/<pid>/status` `PPid:` to find `root_pid`.
 pub const MAX_DESCENDANT_HOPS: usize = 128;
@@ -51,6 +54,9 @@ pub trait FdBroker {
 pub trait PeerCheck {
     /// Best-effort peer pid (`SO_PEERCRED`); 0 when unavailable.
     fn peer_pid(&self, stream: &UnixStream) -> i32;
+
+    /// Peer uid (`SO_PEERCRED`); `None` when unavailable.
+    fn peer_uid(&self, stream: &UnixStream) -> Option<u32>;
 
     /// True when `pid` is `root_pid` or a descendant of it.
     fn is_descendant(&self, pid: i32, root_pid: i32) -> bool;
@@ -125,27 +131,47 @@ pub struct ProcPeerCheck;
 
 impl PeerCheck for ProcPeerCheck {
     fn peer_pid(&self, stream: &UnixStream) -> i32 {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut cred as *mut _ as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        if rc == 0 {
-            cred.pid
-        } else {
-            0
-        }
+        peer_cred(stream).map(|c| c.pid).unwrap_or(0)
+    }
+
+    fn peer_uid(&self, stream: &UnixStream) -> Option<u32> {
+        peer_cred(stream).map(|c| c.uid)
     }
 
     fn is_descendant(&self, pid: i32, root_pid: i32) -> bool {
         is_descendant_linux(pid, root_pid, MAX_DESCENDANT_HOPS)
     }
+}
+
+fn peer_cred(stream: &UnixStream) -> Option<libc::ucred> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(cred)
+    } else {
+        None
+    }
+}
+
+/// Constant-time byte slice equality check for capability nonces.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn send_fd_scm(sock: RawFd, fd: RawFd) -> Result<()> {
@@ -267,9 +293,8 @@ pub fn harden_process() -> Result<()> {
     Ok(())
 }
 
-/// Read the initial secret from `config_fd` (default 3), capped at
-/// `MAX_CONFIG_BYTES`.
-pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
+/// Read bytes from `fd`, capped at `max_bytes`, zeroizing temporary buffers.
+fn read_fd_limited(fd: RawFd, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 65536];
@@ -282,28 +307,76 @@ pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
                 buf.zeroize();
                 // Do not close the caller's fd on error: leak the File wrapper.
                 std::mem::forget(file);
-                return Err(e).context("cannot read config fd");
+                return Err(e).with_context(|| format!("cannot read {label} fd"));
             }
         };
         if n == 0 {
             break;
         }
-        if buf.len() + n > MAX_CONFIG_BYTES {
+        if buf.len() + n > max_bytes {
             chunk.zeroize();
             buf.zeroize();
             std::mem::forget(file);
-            bail!("config larger than 4MiB limit");
+            bail!("{label} larger than {max_bytes} byte limit");
         }
         buf.extend_from_slice(&chunk[..n]);
     }
     chunk.zeroize();
-    // `file` closes the fd on drop; that is fine for the config pipe.
+    // `file` closes the fd on drop; that is fine for the pipe.
     Ok(buf)
 }
 
-pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> {
+/// Read the initial secret from `config_fd` (default 3), capped at
+/// `MAX_CONFIG_BYTES`.
+pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
+    read_fd_limited(fd, MAX_CONFIG_BYTES, "config")
+}
+
+/// Read a capability nonce from `cap_fd`, trimming trailing newlines.
+pub fn read_cap_fd(fd: RawFd) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(read_fd_limited(fd, MAX_CAP_BYTES, "capability")?);
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        bail!("capability nonce from --cap-fd is empty");
+    }
+    Ok(buf)
+}
+
+/// Read a capability nonce from an environment variable name, if requested.
+fn read_cap_env(cap_env: Option<&str>) -> Result<Option<Zeroizing<String>>> {
+    let Some(var) = cap_env else {
+        return Ok(None);
+    };
+    let val = Zeroizing::new(
+        std::env::var(var)
+            .with_context(|| format!("capability environment variable {var} is not set"))?,
+    );
+    let trimmed = val.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        bail!("capability environment variable {var} is empty");
+    }
+    if trimmed.len() == val.len() {
+        Ok(Some(val))
+    } else {
+        Ok(Some(Zeroizing::new(trimmed.to_string())))
+    }
+}
+
+pub fn serve(
+    socket_path: &Path,
+    root_pid: i32,
+    config_fd: RawFd,
+    cap_fd: Option<RawFd>,
+    allow_uid: bool,
+) -> Result<()> {
     harden_process()?;
     let mut config = read_config_fd(config_fd)?;
+    let cap = match cap_fd {
+        Some(fd) => Some(read_cap_fd(fd)?),
+        None => None,
+    };
     let store = MemfdStore;
     let memfd = store.create(&config)?;
     // Drop our plaintext copy; the memfd now holds the only plaintext.
@@ -330,6 +403,7 @@ pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> 
 
     let peer_check = ProcPeerCheck;
     let broker = ScmRightsBroker;
+    let my_uid = unsafe { libc::geteuid() };
 
     // Lifecycle pipe is stdin (fd 0) opened read-only on the session FIFO.
     let lifecycle_fd = libc::STDIN_FILENO;
@@ -372,22 +446,39 @@ pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> 
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => continue,
         };
-        let peer = peer_check.peer_pid(&stream);
-        if root_pid > 0 && peer > 0 && !peer_check.is_descendant(peer, root_pid) {
-            continue;
+        if cap.is_some() || allow_uid {
+            if peer_check.peer_uid(&stream) != Some(my_uid) {
+                continue;
+            }
+        } else {
+            let peer = peer_check.peer_pid(&stream);
+            if root_pid > 0 && peer > 0 && !peer_check.is_descendant(peer, root_pid) {
+                continue;
+            }
         }
-        let mut req_buf = [0u8; 32];
-        let n = match (&stream).read(&mut req_buf) {
+        let mut req_buf = Zeroizing::new([0u8; 512]);
+        let n = match (&stream).read(&mut req_buf[..]) {
             Ok(n) => n,
             Err(_) => continue,
         };
-        let req = String::from_utf8_lossy(&req_buf[..n]);
-        let req = req.trim();
-        if req == "SHUTDOWN" {
-            break 'outer;
+        let mut req_bytes = &req_buf[..n];
+        while matches!(req_bytes.last(), Some(b'\n' | b'\r')) {
+            req_bytes = &req_bytes[..req_bytes.len() - 1];
         }
-        if req != "GET" {
-            continue;
+        if let Some(expected_cap) = cap.as_deref() {
+            let Some(presented) = req_bytes.strip_prefix(b"GET ") else {
+                continue;
+            };
+            if !constant_time_eq(presented, expected_cap.as_slice()) {
+                continue;
+            }
+        } else {
+            if req_bytes == b"SHUTDOWN" {
+                break 'outer;
+            }
+            if req_bytes != b"GET" {
+                continue;
+            }
         }
         match store.reopen(&memfd) {
             Ok(desc) => {
@@ -409,7 +500,8 @@ pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> 
 // ── client helpers ───────────────────────────────────────────────────────
 
 /// Connect to the broker, request the secret fd, and receive it.
-fn request_fd(socket_path: &Path) -> Result<OwnedFd> {
+fn request_fd(socket_path: &Path, cap_env: Option<&str>) -> Result<OwnedFd> {
+    let cap = read_cap_env(cap_env)?;
     let stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
             "cannot reach auth session socket: {}",
@@ -417,9 +509,18 @@ fn request_fd(socket_path: &Path) -> Result<OwnedFd> {
         )
     })?;
     let broker = ScmRightsBroker;
+    let mut req = Zeroizing::new(Vec::new());
+    if let Some(cap) = cap {
+        req.extend_from_slice(b"GET ");
+        req.extend_from_slice(cap.as_bytes());
+        req.push(b'\n');
+    } else {
+        req.extend_from_slice(b"GET\n");
+    }
     (&stream)
-        .write_all(b"GET\n")
+        .write_all(&req)
         .context("cannot send credential request")?;
+    drop(req);
     let fd = broker.recv_fd(&stream)?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
@@ -430,6 +531,7 @@ pub fn exec_client(
     socket_path: &Path,
     env_vars: &[String],
     env_values: &[String],
+    cap_env: Option<&str>,
     cmd: &[String],
 ) -> Result<()> {
     if cmd.is_empty() {
@@ -439,7 +541,7 @@ pub fn exec_client(
         bail!("client mode requires at least one --env or --env-value");
     }
     let _ = harden_process();
-    let fd = request_fd(socket_path)?;
+    let fd = request_fd(socket_path, cap_env)?;
     let raw_fd = fd.as_raw_fd();
 
     // The received descriptor must survive exec.
@@ -495,7 +597,11 @@ fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 }
 
 /// `execvpe` with an explicit environment.
-fn exec_with_env(program: &str, args: &[String], env: &[(String, String)]) -> Result<()> {
+pub(crate) fn exec_with_env(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<()> {
     use std::ffi::CString;
 
     let c_prog = CString::new(program).context("invalid command name")?;
@@ -523,9 +629,9 @@ fn exec_with_env(program: &str, args: &[String], env: &[(String, String)]) -> Re
 }
 
 /// `dump`: write the raw memfd content to stdout.
-pub fn dump(socket_path: &Path) -> Result<()> {
+pub fn dump(socket_path: &Path, cap_env: Option<&str>) -> Result<()> {
     harden_process()?;
-    let fd = request_fd(socket_path)?;
+    let fd = request_fd(socket_path, cap_env)?;
     let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
     let mut buf = [0u8; 65536];
     let stdout = std::io::stdout();
@@ -631,5 +737,13 @@ mod tests {
         let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
         assert_eq!(waited, pid);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(constant_time_eq(b"deadbeef", b"deadbeef"));
+        assert!(!constant_time_eq(b"deadbeef", b"deadbeee"));
+        assert!(!constant_time_eq(b"deadbeef", b"deadbee"));
+        assert!(constant_time_eq(b"", b""));
     }
 }
