@@ -44,8 +44,7 @@ impl Bitwarden {
 
         let session = if !data_json.exists() {
             eprintln!("📥 No vault cache yet — full login (2FA may prompt)...");
-            let session = login_once(cfg, &appdata_dir)
-                .context("bw login failed")?;
+            let session = login_once(cfg, &appdata_dir).context("bw login failed")?;
             // Positive sanity read of the first Bitwarden slot.
             if !sanity_read(cfg, &appdata_dir, &session, first_slot_item) {
                 eprintln!("⚠️  login produced an empty vault cache — forcing sync...");
@@ -57,7 +56,9 @@ impl Bitwarden {
                     true,
                 );
                 if !sanity_read(cfg, &appdata_dir, &session, first_slot_item) {
-                    bail!("vault cache still empty after login+sync (check bw login / server status)");
+                    bail!(
+                        "vault cache still empty after login+sync (check bw login / server status)"
+                    );
                 }
             }
             session
@@ -81,8 +82,14 @@ impl Bitwarden {
 
         if force_sync {
             eprintln!("🔄 Syncing Bitwarden vault...");
-            run_bw(cfg, &appdata_dir, &["sync", "--session", &session], &[], true)
-                .map_err(|_| anyhow::anyhow!("Bitwarden sync failed"))?;
+            run_bw(
+                cfg,
+                &appdata_dir,
+                &["sync", "--session", &session],
+                &[],
+                true,
+            )
+            .map_err(|_| anyhow::anyhow!("Bitwarden sync failed"))?;
             if !sanity_read(cfg, &appdata_dir, &session, first_slot_item) {
                 bail!("vault empty after sync (sync did not populate the vault)");
             }
@@ -153,8 +160,15 @@ impl Bitwarden {
                 serde_json::Value::String(new_content.to_string()),
             );
         let updated = serde_json::to_string(&value)?;
-        let encoded = run_bw_with_stdin(&self.cfg, &self.appdata_dir, &["encode"], &[], &updated, true)
-            .context("bw encode failed")?;
+        let encoded = run_bw_with_stdin(
+            &self.cfg,
+            &self.appdata_dir,
+            &["encode"],
+            &[],
+            &updated,
+            true,
+        )
+        .context("bw encode failed")?;
         let encoded = encoded.trim_end_matches(['\r', '\n']);
         run_bw_with_stdin(
             &self.cfg,
@@ -314,12 +328,7 @@ fn status_is_unlocked(status_json: &str) -> bool {
 }
 
 /// Positive vault-read sanity check for the first Bitwarden slot.
-fn sanity_read(
-    cfg: &BitwardenConfig,
-    appdata_dir: &Path,
-    session: &str,
-    item: &str,
-) -> bool {
+fn sanity_read(cfg: &BitwardenConfig, appdata_dir: &Path, session: &str, item: &str) -> bool {
     if item.is_empty() {
         return true;
     }
@@ -340,7 +349,8 @@ fn login_once(cfg: &BitwardenConfig, appdata_dir: &Path) -> Result<SecretString>
     if cfg.keyring_enable {
         if let Some(output) = keyring::fetch(&cfg.keyring_get_bin, &cfg.keyring_entry, true) {
             if let Some(creds) = keyring::parse_bitwarden(&output.raw) {
-                if let (Some(cid), Some(csec)) = (creds.client_id.as_ref(), creds.client_secret.as_ref())
+                if let (Some(cid), Some(csec)) =
+                    (creds.client_id.as_ref(), creds.client_secret.as_ref())
                 {
                     eprintln!("🔑 keyring: logging in with Bitwarden API key (no 2FA)");
                     let login_ok = run_bw(
@@ -372,9 +382,7 @@ fn login_once(cfg: &BitwardenConfig, appdata_dir: &Path) -> Result<SecretString>
                         );
                         return interactive_login(cfg, appdata_dir);
                     }
-                    eprintln!(
-                        "⚠️  API key login failed — trying email/password + 2FA fallback..."
-                    );
+                    eprintln!("⚠️  API key login failed — trying email/password + 2FA fallback...");
                 }
                 if let (Some(email), Some(pw)) = (creds.email.as_ref(), creds.password.as_ref()) {
                     eprintln!("🔑 keyring: using stored Bitwarden email/password (2FA may prompt)");

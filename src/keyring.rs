@@ -240,16 +240,25 @@ mod tests {
     fn parse_bitwarden_api_key() {
         let c = parse_bitwarden("user.abc\nsecret\nmasterpw\nme@example.com").unwrap();
         assert_eq!(c.client_id.as_deref().map(String::as_str), Some("user.abc"));
-        assert_eq!(c.client_secret.as_deref().map(String::as_str), Some("secret"));
+        assert_eq!(
+            c.client_secret.as_deref().map(String::as_str),
+            Some("secret")
+        );
         assert_eq!(c.password.as_deref().map(String::as_str), Some("masterpw"));
-        assert_eq!(c.email.as_deref().map(String::as_str), Some("me@example.com"));
+        assert_eq!(
+            c.email.as_deref().map(String::as_str),
+            Some("me@example.com")
+        );
     }
 
     #[test]
     fn parse_bitwarden_legacy() {
         let c = parse_bitwarden("me@example.com\nmasterpw").unwrap();
         assert!(c.client_id.is_none());
-        assert_eq!(c.email.as_deref().map(String::as_str), Some("me@example.com"));
+        assert_eq!(
+            c.email.as_deref().map(String::as_str),
+            Some("me@example.com")
+        );
         assert_eq!(c.password.as_deref().map(String::as_str), Some("masterpw"));
     }
 

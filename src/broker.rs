@@ -154,8 +154,7 @@ fn send_fd_scm(sock: RawFd, fd: RawFd) -> Result<()> {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let cmsg_space =
-        unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as libc::c_uint) } as usize;
+    let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as libc::c_uint) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -191,8 +190,7 @@ fn recv_fd_scm(sock: RawFd) -> Result<RawFd> {
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let cmsg_space =
-        unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as libc::c_uint) } as usize;
+    let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as libc::c_uint) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -396,8 +394,12 @@ pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> 
 
 /// Connect to the broker, request the secret fd, and receive it.
 fn request_fd(socket_path: &Path) -> Result<OwnedFd> {
-    let stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("cannot reach auth session socket: {}", socket_path.display()))?;
+    let stream = UnixStream::connect(socket_path).with_context(|| {
+        format!(
+            "cannot reach auth session socket: {}",
+            socket_path.display()
+        )
+    })?;
     let broker = ScmRightsBroker;
     (&stream)
         .write_all(b"GET\n")
@@ -441,7 +443,8 @@ pub fn exec_client(
         // ManuallyDrop keeps the descriptor open for exec (File::drop would
         // close it).
         let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(raw_fd) });
-        file.read_to_end(&mut bytes).context("cannot read credential")?;
+        file.read_to_end(&mut bytes)
+            .context("cannot read credential")?;
         let mut value = String::from_utf8_lossy(&bytes).into_owned();
         bytes.zeroize();
         while value.ends_with('\n') {
@@ -575,8 +578,10 @@ mod tests {
     fn memfd_reopen_shares_content_independent_offset() {
         let store = MemfdStore;
         let memfd = store.create(b"abc\ndef").expect("memfd");
-        let mut a = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
-        let mut b = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut a =
+            unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut b =
+            unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
         let mut buf = [0u8; 3];
         a.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"abc");
@@ -585,9 +590,11 @@ mod tests {
         b.read_to_string(&mut full).unwrap();
         assert_eq!(full, "abc\ndef");
         // Mutation through one description is visible to a fresh reopen.
-        let mut w = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut w =
+            unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
         w.write_all(b"XYZ").unwrap();
-        let mut c = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut c =
+            unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
         let mut after = String::new();
         c.read_to_string(&mut after).unwrap();
         assert_eq!(after, "XYZ\ndef");

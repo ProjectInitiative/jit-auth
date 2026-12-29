@@ -56,11 +56,7 @@ pub fn ls(config_path: Option<&Path>) -> Result<()> {
         );
     }
 
-    let helpers: Vec<&str> = ONE_SHOTS
-        .iter()
-        .copied()
-        .filter(|h| in_path(h))
-        .collect();
+    let helpers: Vec<&str> = ONE_SHOTS.iter().copied().filter(|h| in_path(h)).collect();
     if !helpers.is_empty() {
         println!();
         println!("one-shot helpers (secret exported to one command, nothing persists):");

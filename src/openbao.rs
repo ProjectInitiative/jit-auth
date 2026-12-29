@@ -68,7 +68,10 @@ impl OpenbaoClient {
         format!("{}/v1/{}", self.base, path.trim_start_matches('/'))
     }
 
-    fn add_headers(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+    fn add_headers(
+        &self,
+        req: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
         let req = req.header("X-Vault-Token", self.token.as_str());
         if self.namespace.is_empty() {
             req
@@ -134,9 +137,7 @@ impl OpenbaoClient {
     pub fn revoke_self(&self) -> Result<()> {
         let url = self.url("auth/token/revoke-self");
         let req = self.add_headers(self.http_short.post(&url));
-        let resp = req
-            .send()
-            .context("OpenBao revoke-self request failed")?;
+        let resp = req.send().context("OpenBao revoke-self request failed")?;
         let status = resp.status();
         if !status.is_success() {
             bail!("OpenBao revoke-self returned HTTP {status}");
@@ -161,15 +162,16 @@ fn extract_version(root: &Value) -> Option<u64> {
     root.get("data")?
         .get("metadata")?
         .get("version")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
 }
 
 /// Parse a fetched JSON response into a `FetchedSlot`. Errors with
 /// `missing field: <field>` when the field is absent or null.
 fn parse_slot(root: &Value, field: &str) -> Result<FetchedSlot> {
-    let map = extract_logical(root)
-        .cloned()
-        .unwrap_or_default();
+    let map = extract_logical(root).cloned().unwrap_or_default();
     let value = match map.get(field) {
         Some(v) if !v.is_null() => match v {
             Value::String(s) => s.clone(),
@@ -202,11 +204,7 @@ fn login_approle(
     role_id: &str,
     secret_id: &str,
 ) -> Result<SecretString> {
-    let url = format!(
-        "{}/v1/auth/{}/login",
-        cfg.addr.trim_end_matches('/'),
-        mount
-    );
+    let url = format!("{}/v1/auth/{}/login", cfg.addr.trim_end_matches('/'), mount);
     let body = json!({"role_id": role_id, "secret_id": secret_id});
     let resp = base_headers(cfg, http.post(&url))
         .json(&body)
@@ -216,7 +214,9 @@ fn login_approle(
     if !status.is_success() {
         bail!("OpenBao AppRole login returned HTTP {status}");
     }
-    let body: Value = resp.json().context("OpenBao AppRole login returned invalid JSON")?;
+    let body: Value = resp
+        .json()
+        .context("OpenBao AppRole login returned invalid JSON")?;
     extract_client_token(&body)
 }
 
@@ -242,7 +242,9 @@ fn login_userpass(
     if !status.is_success() {
         bail!("OpenBao userpass login returned HTTP {status}");
     }
-    let body: Value = resp.json().context("OpenBao userpass login returned invalid JSON")?;
+    let body: Value = resp
+        .json()
+        .context("OpenBao userpass login returned invalid JSON")?;
     extract_client_token(&body)
 }
 

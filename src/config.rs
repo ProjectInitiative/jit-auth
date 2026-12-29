@@ -176,7 +176,10 @@ pub fn default_config_path() -> Result<PathBuf> {
     let home = env::var_os("HOME")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("neither XDG_CONFIG_HOME nor HOME is set"))?;
-    Ok(PathBuf::from(home).join(".config").join("jit-auth").join("config.toml"))
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("jit-auth")
+        .join("config.toml"))
 }
 
 /// Resolve the config path: explicit override or the default.
@@ -221,7 +224,10 @@ fn validate_slots(cfg: &Config) -> Result<()> {
         match slot.source {
             SlotSource::Bitwarden => {
                 if slot.item.is_empty() || slot.item == "REPLACE-ME" {
-                    bail!("slot '{}' has no Bitwarden item (set it in the module options)", name);
+                    bail!(
+                        "slot '{}' has no Bitwarden item (set it in the module options)",
+                        name
+                    );
                 }
             }
             SlotSource::Openbao => {
@@ -232,7 +238,10 @@ fn validate_slots(cfg: &Config) -> Result<()> {
                     );
                 }
                 if slot.field.is_empty() {
-                    bail!("slot '{}' missing OpenBao field (want bao:<path>#<field>)", name);
+                    bail!(
+                        "slot '{}' missing OpenBao field (want bao:<path>#<field>)",
+                        name
+                    );
                 }
             }
             SlotSource::OpenbaoSelf => {
@@ -316,11 +325,8 @@ pub fn resolve_session(cfg: &Config, requested: &[String]) -> Result<ResolvedSes
                     app_name
                 );
             }
-            let binding_entries: Vec<&BindingConfig> = app
-                .bindings
-                .iter()
-                .filter(|b| &b.cmd == cmd)
-                .collect();
+            let binding_entries: Vec<&BindingConfig> =
+                app.bindings.iter().filter(|b| &b.cmd == cmd).collect();
             if binding_entries.is_empty() {
                 bail!("wrapper '{}' has no bindings", cmd);
             }
@@ -391,8 +397,8 @@ pub fn resolve_session(cfg: &Config, requested: &[String]) -> Result<ResolvedSes
 pub fn validate_wrappers(session: &ResolvedSession) -> Result<()> {
     for w in session.wrappers.values() {
         let path = Path::new(&w.bin);
-        let meta = fs::metadata(path)
-            .with_context(|| format!("wrapped binary not found: {}", w.bin))?;
+        let meta =
+            fs::metadata(path).with_context(|| format!("wrapped binary not found: {}", w.bin))?;
         if !meta.is_file() {
             bail!("wrapped binary not found: {}", w.bin);
         }
