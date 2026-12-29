@@ -64,6 +64,24 @@ impl OpenbaoClient {
         self.token.as_str()
     }
 
+    pub fn addr(&self) -> &str {
+        &self.base
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Reconstruct an authenticated client from already-minted credentials.
+    pub fn from_parts(
+        addr: &str,
+        namespace: &str,
+        token: SecretString,
+        minted: bool,
+    ) -> Result<Self> {
+        Self::build(addr, namespace, token, minted)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/v1/{}", self.base, path.trim_start_matches('/'))
     }

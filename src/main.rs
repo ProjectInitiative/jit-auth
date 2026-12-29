@@ -37,6 +37,19 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
     },
+    /// Manage leased / shareable scoped sessions
+    Lease {
+        #[command(subcommand)]
+        command: LeaseCommand,
+    },
+    /// Internal: detached lease daemon
+    #[command(hide = true)]
+    LeaseDaemon {
+        #[arg(long, value_name = "FD")]
+        init_fd: i32,
+        #[arg(long, value_name = "FD")]
+        status_fd: i32,
+    },
     /// Internal: credential broker subprocess
     Serve {
         #[arg(long, value_name = "PATH")]
@@ -45,6 +58,12 @@ enum Command {
         root_pid: i32,
         #[arg(long, default_value_t = 3, value_name = "FD")]
         config_fd: i32,
+        /// Optional fd carrying a 256-bit hex capability nonce
+        #[arg(long, value_name = "FD")]
+        cap_fd: Option<i32>,
+        /// Allow any same-UID peer when --cap-fd is not set
+        #[arg(long)]
+        allow_uid: bool,
     },
     /// Internal: fetch a credential descriptor and exec a command
     ExecClient {
@@ -54,6 +73,9 @@ enum Command {
         env: Vec<String>,
         #[arg(long = "env-value", value_name = "VAR")]
         env_value: Vec<String>,
+        /// Environment variable carrying the lease capability nonce
+        #[arg(long, value_name = "VAR")]
+        cap_env: Option<String>,
         #[arg(
             last = true,
             required = true,
@@ -67,6 +89,68 @@ enum Command {
     Dump {
         #[arg(long, value_name = "PATH")]
         socket: PathBuf,
+        /// Environment variable carrying the lease capability nonce
+        #[arg(long, value_name = "VAR")]
+        cap_env: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LeaseCommand {
+    /// Start a new leased session (authenticates in the foreground)
+    Start {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(required = true, value_name = "APP")]
+        apps: Vec<String>,
+        /// Lease time-to-live (e.g. 30s, 15m, 4h, 1d)
+        #[arg(long, default_value = jit_auth::lease::DEFAULT_TTL, value_name = "DUR")]
+        ttl: String,
+        /// Allow any process running as the same UID (skip capability nonce)
+        #[arg(long)]
+        allow_uid: bool,
+        /// Force `bw sync` before fetching Bitwarden slots
+        #[arg(long)]
+        sync: bool,
+        /// Override config path
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+    /// List active leases
+    Ls,
+    /// Attach an interactive shell to an active lease
+    Attach {
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Shell to spawn (default: $SHELL or /bin/sh)
+        #[arg(long, value_name = "PATH")]
+        shell: Option<String>,
+    },
+    /// Execute a command inside an active lease environment
+    Exec {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(
+            last = true,
+            required = true,
+            num_args = 1..,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        cmd: Vec<String>,
+    },
+    /// Print shell export statements for an active lease
+    Env {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Revoke an active lease (or all leases with --all)
+    Revoke {
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
+        /// Revoke all active leases
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -130,25 +214,70 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             jit_auth::ls::ls(config.as_deref())?;
             Ok(0)
         }
+        Command::Lease { command } => match command {
+            LeaseCommand::Start {
+                name,
+                apps,
+                ttl,
+                allow_uid,
+                sync,
+                config,
+            } => {
+                let opts = jit_auth::lease::StartOptions {
+                    ttl,
+                    allow_uid,
+                    sync,
+                    config_path: config,
+                };
+                jit_auth::lease::start(&name, &apps, &opts)?;
+                Ok(0)
+            }
+            LeaseCommand::Ls => {
+                jit_auth::lease::ls()?;
+                Ok(0)
+            }
+            LeaseCommand::Attach { name, shell } => {
+                jit_auth::lease::attach(&name, shell.as_deref())
+            }
+            LeaseCommand::Exec { name, cmd } => {
+                jit_auth::lease::exec(&name, &cmd)?;
+                Ok(0)
+            }
+            LeaseCommand::Env { name } => {
+                jit_auth::lease::print_env(&name)?;
+                Ok(0)
+            }
+            LeaseCommand::Revoke { name, all } => {
+                jit_auth::lease::revoke(name.as_deref(), all)?;
+                Ok(0)
+            }
+        },
+        Command::LeaseDaemon { init_fd, status_fd } => {
+            jit_auth::lease::daemon(init_fd, status_fd)?;
+            Ok(0)
+        }
         Command::Serve {
             socket,
             root_pid,
             config_fd,
+            cap_fd,
+            allow_uid,
         } => {
-            jit_auth::broker::serve(&socket, root_pid, config_fd)?;
+            jit_auth::broker::serve(&socket, root_pid, config_fd, cap_fd, allow_uid)?;
             Ok(0)
         }
         Command::ExecClient {
             socket,
             env,
             env_value,
+            cap_env,
             cmd,
         } => {
-            jit_auth::broker::exec_client(&socket, &env, &env_value, &cmd)?;
+            jit_auth::broker::exec_client(&socket, &env, &env_value, cap_env.as_deref(), &cmd)?;
             Ok(0)
         }
-        Command::Dump { socket } => {
-            jit_auth::broker::dump(&socket)?;
+        Command::Dump { socket, cap_env } => {
+            jit_auth::broker::dump(&socket, cap_env.as_deref())?;
             Ok(0)
         }
     }
