@@ -37,13 +37,16 @@ impl SlotSource {
     }
 }
 
-/// Binding delivery mode: `fd` -> `/proc/self/fd/N`; `value` -> literal content.
+/// Binding delivery mode: `fd` -> `/proc/self/fd/N`; `value` -> literal content;
+/// `tmpfile` -> `0600` file in a private `0700` RAM-backed (`$XDG_RUNTIME_DIR`) dir,
+/// synced back into the broker memfd on exit so atomic-rename writers (e.g. `rclone`) work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingMode {
     #[default]
     Fd,
     Value,
+    Tmpfile,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -227,6 +230,7 @@ pub struct Wrapper {
     pub slot: String,
     pub env_fd: Vec<String>,
     pub env_value: Vec<String>,
+    pub env_tmpfile: Vec<String>,
 }
 
 /// Default config path: `$XDG_CONFIG_HOME/jit-auth/config.toml` or
@@ -486,6 +490,7 @@ pub fn resolve_session(cfg: &Config, requested: &[String]) -> Result<ResolvedSes
             let mut slot: Option<String> = None;
             let mut env_fd: Vec<String> = Vec::new();
             let mut env_value: Vec<String> = Vec::new();
+            let mut env_tmpfile: Vec<String> = Vec::new();
             for b in binding_entries {
                 if !is_valid_env_var(&b.var) {
                     bail!("invalid env var name in binding: {}", b.var);
@@ -511,6 +516,7 @@ pub fn resolve_session(cfg: &Config, requested: &[String]) -> Result<ResolvedSes
                 match b.mode {
                     BindingMode::Fd => env_fd.push(b.var.clone()),
                     BindingMode::Value => env_value.push(b.var.clone()),
+                    BindingMode::Tmpfile => env_tmpfile.push(b.var.clone()),
                 }
             }
             let slot = slot.expect("non-empty bindings");
@@ -522,6 +528,7 @@ pub fn resolve_session(cfg: &Config, requested: &[String]) -> Result<ResolvedSes
                     slot,
                     env_fd,
                     env_value,
+                    env_tmpfile,
                 },
             );
         }
@@ -865,5 +872,28 @@ mod tests {
         );
         let err = validate_slots(&self_writeback).unwrap_err();
         assert!(err.to_string().contains("does not support writeback"));
+    }
+
+    #[test]
+    fn tmpfile_binding_mode_resolves() {
+        let cfg = parse(
+            r#"
+            [slots.rclone]
+            source = "openbao"
+            path = "kv/data/user/rclone"
+            field = "config"
+            writeback = true
+
+            [apps.rclone]
+            slots = ["rclone"]
+            wrappers = { rclone = "/bin/true" }
+            bindings = [{ cmd = "rclone", var = "RCLONE_CONFIG", slot = "rclone", mode = "tmpfile" }]
+            "#,
+        );
+        let session = resolve_session(&cfg, &["rclone".to_string()]).unwrap();
+        let w = &session.wrappers["rclone"];
+        assert!(w.env_fd.is_empty());
+        assert!(w.env_value.is_empty());
+        assert_eq!(w.env_tmpfile, vec!["RCLONE_CONFIG".to_string()]);
     }
 }

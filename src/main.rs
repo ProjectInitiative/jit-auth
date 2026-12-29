@@ -108,6 +108,8 @@ enum Command {
         env: Vec<String>,
         #[arg(long = "env-value", value_name = "VAR")]
         env_value: Vec<String>,
+        #[arg(long = "env-tmpfile", value_name = "VAR")]
+        env_tmpfile: Vec<String>,
         /// Environment variable carrying the lease capability nonce
         #[arg(long, value_name = "VAR")]
         cap_env: Option<String>,
@@ -328,11 +330,19 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             socket,
             env,
             env_value,
+            env_tmpfile,
             cap_env,
             cmd,
         } => {
-            jit_auth::broker::exec_client(&socket, &env, &env_value, cap_env.as_deref(), &cmd)?;
-            Ok(0)
+            let code = jit_auth::broker::exec_client(
+                &socket,
+                &env,
+                &env_value,
+                &env_tmpfile,
+                cap_env.as_deref(),
+                &cmd,
+            )?;
+            Ok(code)
         }
         Command::Dump { socket, cap_env } => {
             jit_auth::broker::dump(&socket, cap_env.as_deref())?;

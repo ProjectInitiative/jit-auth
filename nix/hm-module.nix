@@ -97,9 +97,10 @@ let
         type = types.enum [
           "fd"
           "value"
+          "tmpfile"
         ];
         default = "fd";
-        description = "fd -> /proc/self/fd/N; value -> literal slot content.";
+        description = "fd -> /proc/self/fd/N; value -> literal slot content; tmpfile -> 0600 file in a private 0700 RAM-backed dir synced back to the broker memfd on exit.";
       };
     };
   };

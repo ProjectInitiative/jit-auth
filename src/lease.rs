@@ -84,6 +84,8 @@ struct WrapperSpec {
     slot: String,
     env_fd: Vec<String>,
     env_value: Vec<String>,
+    #[serde(default)]
+    env_tmpfile: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -497,6 +499,7 @@ pub fn start(name: &str, apps: &[String], opts: &StartOptions) -> Result<()> {
             slot: w.slot.clone(),
             env_fd: w.env_fd.clone(),
             env_value: w.env_value.clone(),
+            env_tmpfile: w.env_tmpfile.clone(),
         })
         .collect();
     let init = DaemonInit {
@@ -1089,6 +1092,7 @@ fn run_daemon(init_fd: RawFd, status_slot: &mut Option<fs::File>) -> Result<()> 
             slot: w.slot.clone(),
             env_fd: w.env_fd.clone(),
             env_value: w.env_value.clone(),
+            env_tmpfile: w.env_tmpfile.clone(),
         };
         let script = wrapper_script(&exe, socket, &wrapper, cap_env);
         let path = bin_dir.join(&w.name);

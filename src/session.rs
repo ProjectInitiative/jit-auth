@@ -712,6 +712,10 @@ pub(crate) fn wrapper_script(
         line.push_str(" --env-value ");
         line.push_str(&sh_quote(var));
     }
+    for var in &wrapper.env_tmpfile {
+        line.push_str(" --env-tmpfile ");
+        line.push_str(&sh_quote(var));
+    }
     line.push_str(" -- ");
     line.push_str(&sh_quote(&wrapper.bin));
     line.push_str(" \"$@\"\n");

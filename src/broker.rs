@@ -12,13 +12,18 @@
 //! Linux implementation is shipped.
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum secret size accepted from the config pipe.
@@ -525,47 +530,187 @@ fn request_fd(socket_path: &Path, cap_env: Option<&str>) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `exec-client`: fetch the secret fd, set requested env vars, exec the
-/// command. Requires at least one `--env` or `--env-value`.
+static CLIENT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_client_signal(sig: libc::c_int) {
+    CLIENT_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+struct TmpDirGuard(PathBuf);
+
+impl Drop for TmpDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_tmp_dir() -> Result<TmpDirGuard> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+
+    for _ in 0..16 {
+        let mut rnd = [0u8; 16];
+        let n = unsafe { libc::getrandom(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len(), 0) };
+        let suffix = if n == rnd.len() as isize {
+            rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        } else {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{pid}-{nanos:x}")
+        };
+        let dir = base.join(format!("jit-auth-tmp-{suffix}"));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                // Re-apply 0700 in case umask masked anything.
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                return Ok(TmpDirGuard(dir));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot create private tmpdir {}", dir.display()));
+            }
+        }
+    }
+    bail!(
+        "cannot create unique private tmpdir under {}",
+        base.display()
+    )
+}
+
+fn read_memfd(raw_fd: RawFd) -> Result<Zeroizing<Vec<u8>>> {
+    if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot rewind credential fd");
+    }
+    let mut file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(raw_fd) });
+    let mut buf = Zeroizing::new(Vec::new());
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                chunk.zeroize();
+                return Err(e).context("cannot read credential");
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_CONFIG_BYTES {
+            chunk.zeroize();
+            bail!("credential larger than {MAX_CONFIG_BYTES} byte limit");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    chunk.zeroize();
+    let _ = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) };
+    Ok(buf)
+}
+
+fn write_memfd(raw_fd: RawFd, data: &[u8]) -> Result<()> {
+    if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot rewind credential fd");
+    }
+    if unsafe { libc::ftruncate(raw_fd, 0) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot truncate credential fd");
+    }
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let n = unsafe {
+            libc::write(
+                raw_fd,
+                remaining.as_ptr() as *const libc::c_void,
+                remaining.len(),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("cannot update credential fd");
+        }
+        remaining = &remaining[n as usize..];
+    }
+    let _ = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) };
+    Ok(())
+}
+
+fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut file =
+        File::open(path).with_context(|| format!("cannot read back {}", path.display()))?;
+    let mut buf = Zeroizing::new(Vec::new());
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                chunk.zeroize();
+                return Err(e).with_context(|| format!("cannot read back {}", path.display()));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > max_bytes {
+            chunk.zeroize();
+            bail!("updated credential larger than {max_bytes} byte limit");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    chunk.zeroize();
+    Ok(buf)
+}
+
+/// `exec-client`: fetch the secret fd, set requested env vars, and run the
+/// command. Requires at least one `--env`, `--env-value`, or `--env-tmpfile`.
+///
+/// When `--env-tmpfile` is requested, the command runs as a child with a `0600`
+/// file inside a private `0700` RAM-backed directory (`$XDG_RUNTIME_DIR`). On
+/// exit, any changed non-empty content is written back into the broker memfd
+/// and the temporary directory is unconditionally removed.
 pub fn exec_client(
     socket_path: &Path,
     env_vars: &[String],
     env_values: &[String],
+    env_tmpfiles: &[String],
     cap_env: Option<&str>,
     cmd: &[String],
-) -> Result<()> {
+) -> Result<i32> {
     if cmd.is_empty() {
         bail!("client mode requires -- <command>");
     }
-    if env_vars.is_empty() && env_values.is_empty() {
-        bail!("client mode requires at least one --env or --env-value");
+    if env_vars.is_empty() && env_values.is_empty() && env_tmpfiles.is_empty() {
+        bail!("client mode requires at least one --env, --env-value, or --env-tmpfile");
     }
     let _ = harden_process();
     let fd = request_fd(socket_path, cap_env)?;
     let raw_fd = fd.as_raw_fd();
 
-    // The received descriptor must survive exec.
-    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
-    if flags < 0 {
-        bail!("failed to prepare credential descriptor");
-    }
-    if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-        bail!("failed to prepare credential descriptor");
+    // Only keep the raw memfd open across exec when an `--env` fd path is bound.
+    if !env_vars.is_empty() {
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+        if flags < 0 {
+            bail!("failed to prepare credential descriptor");
+        }
+        if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+            bail!("failed to prepare credential descriptor");
+        }
     }
 
     let mut env: Vec<(String, String)> = std::env::vars().collect();
 
+    let mut cached_bytes: Option<Zeroizing<Vec<u8>>> = None;
     if !env_values.is_empty() {
-        // Read our own description to EOF; the offset is independent from
-        // other clients. Rewind afterwards for any --env path binding.
-        let mut bytes = Vec::new();
-        // ManuallyDrop keeps the descriptor open for exec (File::drop would
-        // close it).
-        let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(raw_fd) });
-        file.read_to_end(&mut bytes)
-            .context("cannot read credential")?;
-        let mut value = String::from_utf8_lossy(&bytes).into_owned();
-        bytes.zeroize();
+        let bytes = read_memfd(raw_fd)?;
+        let mut value = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
         while value.ends_with('\n') {
             value.pop();
         }
@@ -575,17 +720,96 @@ pub fn exec_client(
         for var in env_values {
             set_env(&mut env, var, &value);
         }
-        // Rewind the shared description for this process.
-        if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
-            // best effort, mirroring reference
-        }
-        value.zeroize();
+        cached_bytes = Some(bytes);
     }
     for var in env_vars {
         set_env(&mut env, var, &format!("/proc/self/fd/{raw_fd}"));
     }
 
-    exec_with_env(&cmd[0], cmd, &env)
+    if env_tmpfiles.is_empty() {
+        exec_with_env(&cmd[0], cmd, &env)?;
+        return Ok(0);
+    }
+
+    let orig = match cached_bytes {
+        Some(b) => b,
+        None => read_memfd(raw_fd)?,
+    };
+    let tmp_guard = create_private_tmp_dir()?;
+    let cfg_path = tmp_guard.0.join("config");
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cfg_path)
+            .with_context(|| format!("cannot create {}", cfg_path.display()))?;
+        f.write_all(&orig)
+            .with_context(|| format!("cannot populate {}", cfg_path.display()))?;
+        f.flush()
+            .with_context(|| format!("cannot flush {}", cfg_path.display()))?;
+    }
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    for var in env_tmpfiles {
+        set_env(&mut env, var, &cfg_str);
+    }
+
+    CLIENT_SIGNAL.store(0, Ordering::SeqCst);
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            on_client_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_client_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_client_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .spawn()
+        .with_context(|| format!("cannot execute {}", cmd[0]))?;
+
+    let mut forwarded = 0i32;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("failed waiting for {}", cmd[0]))?
+        {
+            break status;
+        }
+        let sig = CLIENT_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 && sig != forwarded {
+            unsafe {
+                libc::kill(child.id() as i32, sig);
+            }
+            forwarded = sig;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    if let Ok(updated) = read_file_limited(&cfg_path, MAX_CONFIG_BYTES) {
+        if !updated.is_empty() && updated.as_slice() != orig.as_slice() {
+            if let Err(e) = write_memfd(raw_fd, &updated) {
+                eprintln!("warning: failed to sync updated credential back to session: {e:#}");
+            }
+        }
+    }
+
+    drop(tmp_guard);
+
+    let code = match status.code() {
+        Some(c) => c,
+        None => 128 + status.signal().unwrap_or(0),
+    };
+    Ok(code)
 }
 
 fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
