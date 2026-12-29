@@ -43,6 +43,7 @@ impl Bitwarden {
         }
 
         let session = if !data_json.exists() {
+            ensure_server_url(cfg, &appdata_dir)?;
             eprintln!("📥 No vault cache yet — full login (2FA may prompt)...");
             let session = login_once(cfg, &appdata_dir).context("bw login failed")?;
             // Positive sanity read of the first Bitwarden slot.
@@ -71,6 +72,7 @@ impl Bitwarden {
                 _ => {
                     eprintln!("⚠️  unlock failed — falling back to full login (2FA may prompt)...");
                     let _ = std::fs::remove_file(&data_json);
+                    ensure_server_url(cfg, &appdata_dir)?;
                     login_once(cfg, &appdata_dir).context("bw login failed")?
                 }
             }
@@ -204,6 +206,26 @@ fn prepare_appdata_dir(dir: &Path) -> Result<()> {
         )
     })?;
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn ensure_server_url(cfg: &BitwardenConfig, appdata_dir: &Path) -> Result<()> {
+    if cfg.server_url.is_empty() {
+        return Ok(());
+    }
+    run_bw(
+        cfg,
+        appdata_dir,
+        &["config", "server", &cfg.server_url],
+        &[],
+        true,
+    )
+    .with_context(|| {
+        format!(
+            "failed to configure Bitwarden server URL ({})",
+            cfg.server_url
+        )
+    })?;
     Ok(())
 }
 

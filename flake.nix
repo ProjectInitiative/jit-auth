@@ -64,9 +64,16 @@
         };
       });
 
-      checks = forAllSystems (pkgs: {
-        jit-auth = self.packages.${pkgs.stdenv.hostPlatform.system}.jit-auth;
-      });
+      checks = forAllSystems (
+        pkgs:
+        let
+          jit-auth = self.packages.${pkgs.stdenv.hostPlatform.system}.jit-auth;
+        in
+        {
+          inherit jit-auth;
+          vm-integration = import ./nix/tests/vm-integration.nix { inherit pkgs jit-auth; };
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
 

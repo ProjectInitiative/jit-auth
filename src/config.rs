@@ -47,6 +47,7 @@ pub struct SessionConfig {
 #[serde(default)]
 pub struct BitwardenConfig {
     pub appdata_dir: Option<String>,
+    pub server_url: String,
     pub bw_bin: String,
     pub keyring_enable: bool,
     pub keyring_entry: String,
@@ -57,6 +58,7 @@ impl Default for BitwardenConfig {
     fn default() -> Self {
         BitwardenConfig {
             appdata_dir: None,
+            server_url: String::new(),
             bw_bin: "bw".to_string(),
             keyring_enable: false,
             keyring_entry: "bitwarden/credentials".to_string(),

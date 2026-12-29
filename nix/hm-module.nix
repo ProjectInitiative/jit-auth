@@ -134,6 +134,7 @@ let
   bitwardenConfigured =
     hasBitwardenSlots
     || cfg.backend.bitwarden.appdata_dir != null
+    || cfg.backend.bitwarden.server_url != ""
     || cfg.backend.bitwarden.bw_bin != "bw"
     || cfg.backend.bitwarden.keyring_enable
     || cfg.backend.bitwarden.keyring_entry != "bitwarden/credentials"
@@ -157,6 +158,7 @@ let
       bitwarden = lib.optionalAttrs bitwardenConfigured {
         inherit (cfg.backend.bitwarden)
           appdata_dir
+          server_url
           bw_bin
           keyring_enable
           keyring_entry
@@ -235,6 +237,11 @@ in
         type = types.nullOr types.str;
         default = null;
         description = "BITWARDENCLI_APPDATA_DIR (tmpfs cache dir); omitted means /run/user/<uid>/bitwarden.";
+      };
+      server_url = mkOption {
+        type = types.str;
+        default = "";
+        description = "Optional self-hosted Bitwarden/Vaultwarden server URL applied before login.";
       };
       bw_bin = mkOption {
         type = types.str;
