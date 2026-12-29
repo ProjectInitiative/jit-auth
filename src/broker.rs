@@ -257,6 +257,16 @@ pub fn is_descendant_linux(pid: i32, root: i32, max_hops: usize) -> bool {
 
 // ── serve ────────────────────────────────────────────────────────────────
 
+/// Disable core dumps and block non-root same-UID `ptrace` / `/proc/<pid>/mem`
+/// reads against this process (holds even when `kernel.yama.ptrace_scope = 0`).
+pub fn harden_process() -> Result<()> {
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("prctl(PR_SET_DUMPABLE, 0) failed");
+    }
+    Ok(())
+}
+
 /// Read the initial secret from `config_fd` (default 3), capped at
 /// `MAX_CONFIG_BYTES`.
 pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
@@ -268,6 +278,8 @@ pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
+                chunk.zeroize();
+                buf.zeroize();
                 // Do not close the caller's fd on error: leak the File wrapper.
                 std::mem::forget(file);
                 return Err(e).context("cannot read config fd");
@@ -277,16 +289,20 @@ pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
             break;
         }
         if buf.len() + n > MAX_CONFIG_BYTES {
+            chunk.zeroize();
+            buf.zeroize();
             std::mem::forget(file);
             bail!("config larger than 4MiB limit");
         }
         buf.extend_from_slice(&chunk[..n]);
     }
+    chunk.zeroize();
     // `file` closes the fd on drop; that is fine for the config pipe.
     Ok(buf)
 }
 
 pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> {
+    harden_process()?;
     let mut config = read_config_fd(config_fd)?;
     let store = MemfdStore;
     let memfd = store.create(&config)?;
@@ -422,6 +438,7 @@ pub fn exec_client(
     if env_vars.is_empty() && env_values.is_empty() {
         bail!("client mode requires at least one --env or --env-value");
     }
+    let _ = harden_process();
     let fd = request_fd(socket_path)?;
     let raw_fd = fd.as_raw_fd();
 
@@ -507,6 +524,7 @@ fn exec_with_env(program: &str, args: &[String], env: &[(String, String)]) -> Re
 
 /// `dump`: write the raw memfd content to stdout.
 pub fn dump(socket_path: &Path) -> Result<()> {
+    harden_process()?;
     let fd = request_fd(socket_path)?;
     let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
     let mut buf = [0u8; 65536];
@@ -598,5 +616,20 @@ mod tests {
         let mut after = String::new();
         c.read_to_string(&mut after).unwrap();
         assert_eq!(after, "XYZ\ndef");
+    }
+
+    #[test]
+    fn harden_process_clears_dumpable() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let ok = harden_process().is_ok()
+                && unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } == 0;
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 }
