@@ -47,9 +47,8 @@
         }
       );
 
-      devShells = forAllSystems (
-        pkgs:
-        pkgs.mkShell {
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
           packages = with pkgs; [
             cargo
             rustc
@@ -62,8 +61,8 @@
             bitwarden-cli
           ];
           RUST_BACKTRACE = "1";
-        }
-      );
+        };
+      });
 
       checks = forAllSystems (pkgs: {
         jit-auth = self.packages.${pkgs.stdenv.hostPlatform.system}.jit-auth;
