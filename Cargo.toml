@@ -1,0 +1,24 @@
+[package]
+name = "jit-auth"
+version = "0.1.0"
+edition = "2021"
+description = "Temporary authenticated development shells backed by Bitwarden and OpenBao"
+license = "MIT"
+
+[[bin]]
+name = "jit-auth"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+sha2 = "0.10"
+hex = "0.4"
+zeroize = { version = "1", features = ["derive"] }
+libc = "0.2"
+base64 = "0.22"
+rpassword = "7"

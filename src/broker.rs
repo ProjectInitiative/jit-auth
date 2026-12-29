@@ -1,0 +1,595 @@
+//! Session credential broker: `serve`, `exec-client`, and `dump`.
+//!
+//! The broker owns one anonymous `memfd` created at startup and populated
+//! once from its input fd. That RAM-only file is the authoritative MUTABLE
+//! session state. On every authorized `GET`, the broker opens a fresh
+//! open-file description on the same memfd (`/proc/self/fd/<memfd>` with
+//! `O_RDWR` — independent offset, shared content) and passes it to the client
+//! over `SCM_RIGHTS`.
+//!
+//! Platform operations are isolated behind three small traits so a future
+//! target can swap them: `SecretStore`, `FdBroker`, `PeerCheck`. Only the
+//! Linux implementation is shipped.
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::{Read, Write};
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::IntoRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use zeroize::Zeroize;
+
+/// Maximum secret size accepted from the config pipe.
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum hops when walking `/proc/<pid>/status` `PPid:` to find `root_pid`.
+pub const MAX_DESCENDANT_HOPS: usize = 128;
+
+// ── Platform seams ───────────────────────────────────────────────────────
+
+/// Anonymous backing store holding one secret's mutable bytes.
+pub trait SecretStore {
+    /// Opaque handle to the created store.
+    type Handle;
+
+    /// Create an anonymous store and populate it with `data`.
+    fn create(&self, data: &[u8]) -> Result<Self::Handle>;
+
+    /// Open a fresh open-file description (independent offset) on the store.
+    fn reopen(&self, handle: &Self::Handle) -> Result<OwnedFd>;
+}
+
+/// Passes a usable descriptor to a child over a socket.
+pub trait FdBroker {
+    fn send_fd(&self, stream: &UnixStream, fd: RawFd) -> Result<()>;
+    fn recv_fd(&self, stream: &UnixStream) -> Result<RawFd>;
+}
+
+/// Decides whether a peer process is authorized to receive the secret.
+pub trait PeerCheck {
+    /// Best-effort peer pid (`SO_PEERCRED`); 0 when unavailable.
+    fn peer_pid(&self, stream: &UnixStream) -> i32;
+
+    /// True when `pid` is `root_pid` or a descendant of it.
+    fn is_descendant(&self, pid: i32, root_pid: i32) -> bool;
+}
+
+// ── Linux implementations ────────────────────────────────────────────────
+
+/// Linux `memfd_create`-backed anonymous store.
+pub struct MemfdStore;
+
+impl SecretStore for MemfdStore {
+    type Handle = OwnedFd;
+
+    fn create(&self, data: &[u8]) -> Result<OwnedFd> {
+        let name = std::ffi::CString::new("jit-auth-config").expect("static name");
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("memfd_create failed");
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut remaining: &[u8] = data;
+        while !remaining.is_empty() {
+            let n = unsafe {
+                libc::write(
+                    owned.as_raw_fd(),
+                    remaining.as_ptr() as *const libc::c_void,
+                    remaining.len(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                bail!("cannot write session memfd: {err}");
+            }
+            remaining = &remaining[n as usize..];
+        }
+        // Rewind so the initial description starts at offset 0.
+        if unsafe { libc::lseek(owned.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("cannot rewind session memfd");
+        }
+        Ok(owned)
+    }
+
+    fn reopen(&self, handle: &OwnedFd) -> Result<OwnedFd> {
+        let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
+        let cpath = std::ffi::CString::new(path).expect("fd path");
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("cannot reopen session memfd");
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+/// `SCM_RIGHTS` over a Unix stream socket.
+pub struct ScmRightsBroker;
+
+impl FdBroker for ScmRightsBroker {
+    fn send_fd(&self, stream: &UnixStream, fd: RawFd) -> Result<()> {
+        send_fd_scm(stream.as_raw_fd(), fd)
+    }
+
+    fn recv_fd(&self, stream: &UnixStream) -> Result<RawFd> {
+        recv_fd_scm(stream.as_raw_fd())
+    }
+}
+
+/// `SO_PEERCRED` + `/proc/<pid>/status` `PPid:` walk.
+pub struct ProcPeerCheck;
+
+impl PeerCheck for ProcPeerCheck {
+    fn peer_pid(&self, stream: &UnixStream) -> i32 {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            cred.pid
+        } else {
+            0
+        }
+    }
+
+    fn is_descendant(&self, pid: i32, root_pid: i32) -> bool {
+        is_descendant_linux(pid, root_pid, MAX_DESCENDANT_HOPS)
+    }
+}
+
+fn send_fd_scm(sock: RawFd, fd: RawFd) -> Result<()> {
+    let data = b"K";
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as libc::c_uint) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            bail!("cannot build SCM_RIGHTS control message");
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as libc::c_uint) as _;
+        std::ptr::copy_nonoverlapping(
+            &fd as *const RawFd as *const u8,
+            libc::CMSG_DATA(cmsg),
+            size_of::<libc::c_int>(),
+        );
+    }
+
+    let n = unsafe { libc::sendmsg(sock, &msg, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error()).context("sendmsg failed");
+    }
+    Ok(())
+}
+
+fn recv_fd_scm(sock: RawFd) -> Result<RawFd> {
+    let mut data = [0u8; 16];
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as libc::c_uint) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+
+    let n = unsafe { libc::recvmsg(sock, &mut msg, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to receive credential");
+    }
+
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let mut fd: libc::c_int = -1;
+                std::ptr::copy_nonoverlapping(
+                    libc::CMSG_DATA(cmsg),
+                    &mut fd as *mut libc::c_int as *mut u8,
+                    size_of::<libc::c_int>(),
+                );
+                if fd >= 0 {
+                    return Ok(fd);
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    bail!("auth session did not provide a credential")
+}
+
+/// Read `/proc/<pid>/status` and return its `PPid:` value, or 0 when
+/// unreadable.
+pub fn ppid_of(pid: i32) -> i32 {
+    let path = format!("/proc/{pid}/status");
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            if let Ok(v) = rest.trim().parse::<i32>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+/// True when `pid` is `root` or a process-tree descendant of `root`.
+pub fn is_descendant_linux(pid: i32, root: i32, max_hops: usize) -> bool {
+    let mut cur = pid;
+    for _ in 0..max_hops {
+        if cur == root {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        cur = ppid_of(cur);
+    }
+    false
+}
+
+// ── serve ────────────────────────────────────────────────────────────────
+
+/// Read the initial secret from `config_fd` (default 3), capped at
+/// `MAX_CONFIG_BYTES`.
+pub fn read_config_fd(fd: RawFd) -> Result<Vec<u8>> {
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                // Do not close the caller's fd on error: leak the File wrapper.
+                std::mem::forget(file);
+                return Err(e).context("cannot read config fd");
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_CONFIG_BYTES {
+            std::mem::forget(file);
+            bail!("config larger than 4MiB limit");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    // `file` closes the fd on drop; that is fine for the config pipe.
+    Ok(buf)
+}
+
+pub fn serve(socket_path: &Path, root_pid: i32, config_fd: RawFd) -> Result<()> {
+    let mut config = read_config_fd(config_fd)?;
+    let store = MemfdStore;
+    let memfd = store.create(&config)?;
+    // Drop our plaintext copy; the memfd now holds the only plaintext.
+    config.zeroize();
+    drop(config);
+
+    if let Some(dir) = socket_path.parent() {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("cannot bind {}", socket_path.display()))?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot chmod {}", socket_path.display()))?;
+    listener
+        .set_nonblocking(false)
+        .context("cannot configure listener")?;
+
+    // Readiness signal (parent also polls for the socket).
+    println!("ready");
+    let _ = std::io::stdout().flush();
+
+    let peer_check = ProcPeerCheck;
+    let broker = ScmRightsBroker;
+
+    // Lifecycle pipe is stdin (fd 0) opened read-only on the session FIFO.
+    let lifecycle_fd = libc::STDIN_FILENO;
+    let listener_fd = listener.as_raw_fd();
+
+    'outer: loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: lifecycle_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("poll failed");
+        }
+        // Lifecycle EOF (parent gone) stops the broker.
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut byte = [0u8; 1];
+            let n = unsafe { libc::read(lifecycle_fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
+            if n <= 0 {
+                break 'outer;
+            }
+        }
+        if fds[1].revents & libc::POLLIN == 0 {
+            continue;
+        }
+        let (stream, _addr) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => continue,
+        };
+        let peer = peer_check.peer_pid(&stream);
+        if root_pid > 0 && peer > 0 && !peer_check.is_descendant(peer, root_pid) {
+            continue;
+        }
+        let mut req_buf = [0u8; 32];
+        let n = match (&stream).read(&mut req_buf) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let req = String::from_utf8_lossy(&req_buf[..n]);
+        let req = req.trim();
+        if req == "SHUTDOWN" {
+            break 'outer;
+        }
+        if req != "GET" {
+            continue;
+        }
+        match store.reopen(&memfd) {
+            Ok(desc) => {
+                let _ = broker.send_fd(&stream, desc.as_raw_fd());
+                // `desc` closes here; the client's received fd keeps the
+                // open-file description alive.
+            }
+            Err(e) => {
+                eprintln!("jit-auth-broker: cannot reopen session memfd: {e}");
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(socket_path);
+    drop(memfd);
+    Ok(())
+}
+
+// ── client helpers ───────────────────────────────────────────────────────
+
+/// Connect to the broker, request the secret fd, and receive it.
+fn request_fd(socket_path: &Path) -> Result<OwnedFd> {
+    let stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("cannot reach auth session socket: {}", socket_path.display()))?;
+    let broker = ScmRightsBroker;
+    (&stream)
+        .write_all(b"GET\n")
+        .context("cannot send credential request")?;
+    let fd = broker.recv_fd(&stream)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `exec-client`: fetch the secret fd, set requested env vars, exec the
+/// command. Requires at least one `--env` or `--env-value`.
+pub fn exec_client(
+    socket_path: &Path,
+    env_vars: &[String],
+    env_values: &[String],
+    cmd: &[String],
+) -> Result<()> {
+    if cmd.is_empty() {
+        bail!("client mode requires -- <command>");
+    }
+    if env_vars.is_empty() && env_values.is_empty() {
+        bail!("client mode requires at least one --env or --env-value");
+    }
+    let fd = request_fd(socket_path)?;
+    let raw_fd = fd.as_raw_fd();
+
+    // The received descriptor must survive exec.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if flags < 0 {
+        bail!("failed to prepare credential descriptor");
+    }
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        bail!("failed to prepare credential descriptor");
+    }
+
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+
+    if !env_values.is_empty() {
+        // Read our own description to EOF; the offset is independent from
+        // other clients. Rewind afterwards for any --env path binding.
+        let mut bytes = Vec::new();
+        // ManuallyDrop keeps the descriptor open for exec (File::drop would
+        // close it).
+        let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(raw_fd) });
+        file.read_to_end(&mut bytes).context("cannot read credential")?;
+        let mut value = String::from_utf8_lossy(&bytes).into_owned();
+        bytes.zeroize();
+        while value.ends_with('\n') {
+            value.pop();
+        }
+        if value.is_empty() {
+            bail!("credential content is empty");
+        }
+        for var in env_values {
+            set_env(&mut env, var, &value);
+        }
+        // Rewind the shared description for this process.
+        if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
+            // best effort, mirroring reference
+        }
+        value.zeroize();
+    }
+    for var in env_vars {
+        set_env(&mut env, var, &format!("/proc/self/fd/{raw_fd}"));
+    }
+
+    exec_with_env(&cmd[0], cmd, &env)
+}
+
+fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some(existing) = env.iter_mut().find(|(k, _)| k == key) {
+        existing.1 = value.to_string();
+    } else {
+        env.push((key.to_string(), value.to_string()));
+    }
+}
+
+/// `execvpe` with an explicit environment.
+fn exec_with_env(program: &str, args: &[String], env: &[(String, String)]) -> Result<()> {
+    use std::ffi::CString;
+
+    let c_prog = CString::new(program).context("invalid command name")?;
+    let c_args: Vec<CString> = args
+        .iter()
+        .map(|a| CString::new(a.as_str()))
+        .collect::<std::result::Result<_, _>>()
+        .context("invalid command argument")?;
+    let c_env: Vec<CString> = env
+        .iter()
+        .map(|(k, v)| CString::new(format!("{k}={v}")))
+        .collect::<std::result::Result<_, _>>()
+        .context("invalid environment entry")?;
+
+    let mut argv: Vec<*const libc::c_char> = c_args.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let mut envp: Vec<*const libc::c_char> = c_env.iter().map(|e| e.as_ptr()).collect();
+    envp.push(std::ptr::null());
+
+    unsafe {
+        libc::execvpe(c_prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+    }
+    let err = std::io::Error::last_os_error();
+    bail!("cannot execute {program}: {err}")
+}
+
+/// `dump`: write the raw memfd content to stdout.
+pub fn dump(socket_path: &Path) -> Result<()> {
+    let fd = request_fd(socket_path)?;
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+    let mut buf = [0u8; 65536];
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("cannot read credential"),
+        };
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .context("cannot write credential to stdout")?;
+    }
+    out.flush().context("cannot flush stdout")?;
+    Ok(())
+}
+
+/// Helper for tests: send an arbitrary request to a broker socket.
+pub fn send_request(socket_path: &Path, request: &str) -> Result<UnixStream> {
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| anyhow!("cannot reach auth session socket: {e}"))?;
+    stream
+        .write_all(request.as_bytes())
+        .context("cannot send request")?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descendant_walk_self() {
+        let pid = std::process::id() as i32;
+        assert!(is_descendant_linux(pid, pid, 128));
+    }
+
+    #[test]
+    fn descendant_walk_parent() {
+        let me = std::process::id() as i32;
+        let parent = ppid_of(me);
+        if parent > 0 {
+            assert!(is_descendant_linux(me, parent, 128));
+            assert!(!is_descendant_linux(parent, me, 128));
+        }
+    }
+
+    #[test]
+    fn scm_roundtrip_send_recv() {
+        use std::os::unix::net::UnixStream as S;
+        let (a, b) = S::pair().expect("socketpair");
+        let broker = ScmRightsBroker;
+        // Create a memfd with known content and send it.
+        let store = MemfdStore;
+        let memfd = store.create(b"hello-secret").expect("memfd");
+        broker.send_fd(&a, memfd.as_raw_fd()).expect("send_fd");
+        let got = broker.recv_fd(&b).expect("recv_fd");
+        let mut f = unsafe { std::fs::File::from_raw_fd(got) };
+        let mut s = String::new();
+        f.read_to_string(&mut s).expect("read");
+        assert_eq!(s, "hello-secret");
+    }
+
+    #[test]
+    fn memfd_reopen_shares_content_independent_offset() {
+        let store = MemfdStore;
+        let memfd = store.create(b"abc\ndef").expect("memfd");
+        let mut a = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut b = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut buf = [0u8; 3];
+        a.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abc");
+        // Independent offset: b still reads from 0.
+        let mut full = String::new();
+        b.read_to_string(&mut full).unwrap();
+        assert_eq!(full, "abc\ndef");
+        // Mutation through one description is visible to a fresh reopen.
+        let mut w = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        w.write_all(b"XYZ").unwrap();
+        let mut c = unsafe { std::fs::File::from_raw_fd(store.reopen(&memfd).unwrap().into_raw_fd()) };
+        let mut after = String::new();
+        c.read_to_string(&mut after).unwrap();
+        assert_eq!(after, "XYZ\ndef");
+    }
+}
