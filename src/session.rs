@@ -19,6 +19,7 @@ use crate::config::{
     ResolvedSession, SlotSource,
 };
 use crate::infisical::{self, InfisicalClient};
+use crate::local;
 use crate::openbao::{self, OpenbaoClient};
 use crate::secret::{secret_string, sha256_hex, strip_trailing_newlines, SecretString};
 use anyhow::{anyhow, bail, Context, Result};
@@ -234,7 +235,10 @@ pub(crate) fn run_writebacks(
                 };
                 bw.write_notes(&wb.item, &new_val);
             }
-            SlotSource::OpenbaoSelf | SlotSource::InfisicalSelf => {}
+            SlotSource::OpenbaoSelf
+            | SlotSource::InfisicalSelf
+            | SlotSource::Keyring
+            | SlotSource::Command => {}
             SlotSource::Infisical => {
                 let Some(inf) = infisical else {
                     eprintln!(
@@ -431,6 +435,17 @@ pub(crate) fn prepare_session(
                     .ok_or_else(|| anyhow!("Infisical backend not authenticated"))?;
                 secret_string(client.token().to_string())
             }
+            SlotSource::Keyring => local::fetch_keyring(&cfg.backend.keyring.get_bin, &slot.item)
+                .with_context(|| {
+                format!("failed to retrieve slot '{slot_name}' from keyring")
+            })?,
+            SlotSource::Command => local::fetch_command(
+                &cfg.backend.keyring.get_bin,
+                &slot.command,
+                slot.stdin_keyring_entry.as_deref(),
+                &slot.env_keyring,
+            )
+            .with_context(|| format!("failed to retrieve slot '{slot_name}' from command"))?,
         };
 
         if slot.writeback {

@@ -19,6 +19,9 @@ pub enum SlotSource {
     Infisical,
     #[serde(rename = "infisical_self")]
     InfisicalSelf,
+    #[serde(rename = "keyring", alias = "passage", alias = "fido2_keyring")]
+    Keyring,
+    Command,
 }
 impl SlotSource {
     pub fn as_str(self) -> &'static str {
@@ -28,6 +31,8 @@ impl SlotSource {
             SlotSource::OpenbaoSelf => "openbao_self",
             SlotSource::Infisical => "infisical",
             SlotSource::InfisicalSelf => "infisical_self",
+            SlotSource::Keyring => "keyring",
+            SlotSource::Command => "command",
         }
     }
 }
@@ -124,6 +129,20 @@ impl Default for InfisicalConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyringConfig {
+    pub get_bin: String,
+}
+
+impl Default for KeyringConfig {
+    fn default() -> Self {
+        KeyringConfig {
+            get_bin: "fido2-keyring-get".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BackendConfig {
     #[serde(default)]
@@ -132,6 +151,8 @@ pub struct BackendConfig {
     pub openbao: OpenbaoConfig,
     #[serde(default)]
     pub infisical: InfisicalConfig,
+    #[serde(default)]
+    pub keyring: KeyringConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,6 +166,12 @@ pub struct SlotConfig {
     pub field: String,
     #[serde(default)]
     pub writeback: bool,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub stdin_keyring_entry: Option<String>,
+    #[serde(default)]
+    pub env_keyring: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -319,6 +346,45 @@ fn validate_slots(cfg: &Config) -> Result<()> {
                     );
                 }
             }
+            SlotSource::Keyring => {
+                if slot.writeback {
+                    bail!("slot '{}' (keyring) does not support writeback", name);
+                }
+                if slot.item.is_empty() || slot.item == "REPLACE-ME" {
+                    bail!("slot '{}' has no keyring entry (set 'item')", name);
+                }
+            }
+            SlotSource::Command => {
+                if slot.writeback {
+                    bail!("slot '{}' (command) does not support writeback", name);
+                }
+                if slot.command.is_empty() || slot.command[0].is_empty() {
+                    bail!(
+                        "slot '{}' has empty command (set 'command = [\"prog\", ...]')",
+                        name
+                    );
+                }
+                if let Some(entry) = &slot.stdin_keyring_entry {
+                    if entry.is_empty() || entry == "REPLACE-ME" {
+                        bail!(
+                            "slot '{}' has empty or placeholder stdin_keyring_entry",
+                            name
+                        );
+                    }
+                }
+                for (var, entry) in &slot.env_keyring {
+                    if !is_valid_env_var(var) {
+                        bail!("slot '{}' has invalid env_keyring var name '{}'", name, var);
+                    }
+                    if entry.is_empty() || entry == "REPLACE-ME" {
+                        bail!(
+                            "slot '{}' env_keyring['{}'] has empty or placeholder keyring entry",
+                            name,
+                            var
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -337,6 +403,11 @@ fn validate_backends(cfg: &Config) -> Result<()> {
         .slots
         .values()
         .any(|s| matches!(s.source, SlotSource::Infisical | SlotSource::InfisicalSelf));
+    let has_keyring = cfg.slots.values().any(|s| {
+        s.source == SlotSource::Keyring
+            || (s.source == SlotSource::Command
+                && (s.stdin_keyring_entry.is_some() || !s.env_keyring.is_empty()))
+    });
     if has_bw && cfg.backend.bitwarden.bw_bin.is_empty() {
         bail!("backend.bitwarden.bw_bin is empty");
     }
@@ -347,6 +418,9 @@ fn validate_backends(cfg: &Config) -> Result<()> {
         && (cfg.backend.infisical.addr.is_empty() || cfg.backend.infisical.addr == "REPLACE-ME")
     {
         bail!("backend.infisical.addr is not set (required for Infisical slots)");
+    }
+    if has_keyring && cfg.backend.keyring.get_bin.is_empty() {
+        bail!("backend.keyring.get_bin is empty");
     }
     Ok(())
 }

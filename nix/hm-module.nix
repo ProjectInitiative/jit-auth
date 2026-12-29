@@ -34,13 +34,17 @@ let
           "openbao_self"
           "infisical"
           "infisical_self"
+          "keyring"
+          "passage"
+          "fido2_keyring"
+          "command"
         ];
         description = "Backend source for this slot.";
       };
       item = mkOption {
         type = types.str;
         default = "";
-        description = "Bitwarden item id/name (bitwarden source).";
+        description = "Bitwarden item id/name (bitwarden source) or keyring entry (keyring/passage/fido2_keyring source).";
       };
       path = mkOption {
         type = types.str;
@@ -52,10 +56,25 @@ let
         default = "";
         description = "OpenBao KV field (openbao source) or Infisical secret name (infisical source).";
       };
+      command = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Argv array executed directly without a shell (command source).";
+      };
+      stdin_keyring_entry = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional keyring entry fetched and piped to the command's stdin (command source).";
+      };
+      env_keyring = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        description = "Optional ENV_VAR -> keyring entry mapping scoped strictly to the child command (command source).";
+      };
       writeback = mkOption {
         type = types.bool;
         default = false;
-        description = "Persist modified non-empty slot content on session exit. Rejected for openbao_self and infisical_self.";
+        description = "Persist modified non-empty slot content on session exit. Rejected for openbao_self, infisical_self, keyring, and command.";
       };
     };
   };
@@ -135,6 +154,16 @@ let
   hasInfisicalSlots = lib.any (slot: slot.source == "infisical" || slot.source == "infisical_self") (
     lib.attrValues cfg.slots
   );
+  hasKeyringSlots = lib.any (
+    slot:
+    builtins.elem slot.source [
+      "keyring"
+      "passage"
+      "fido2_keyring"
+    ]
+    || slot.stdin_keyring_entry != null
+    || slot.env_keyring != { }
+  ) (lib.attrValues cfg.slots);
 
   bitwardenConfigured =
     hasBitwardenSlots
@@ -164,6 +193,8 @@ let
     || cfg.backend.infisical.keyring_enable
     || cfg.backend.infisical.keyring_entry != "infisical/credentials"
     || cfg.backend.infisical.keyring_get_bin != "fido2-keyring-get";
+
+  keyringConfigured = hasKeyringSlots || cfg.backend.keyring.get_bin != "fido2-keyring-get";
 
   configValue = prune {
     session = {
@@ -202,6 +233,9 @@ let
           keyring_get_bin
           ;
       };
+      keyring = lib.optionalAttrs keyringConfigured {
+        inherit (cfg.backend.keyring) get_bin;
+      };
     };
     slots = lib.mapAttrs (_: slot: {
       inherit (slot)
@@ -209,6 +243,9 @@ let
         item
         path
         field
+        command
+        stdin_keyring_entry
+        env_keyring
         writeback
         ;
     }) cfg.slots;
@@ -364,6 +401,14 @@ in
         type = types.str;
         default = "fido2-keyring-get";
         description = "External keyring helper executable (decoupled; not provided by this module).";
+      };
+    };
+
+    backend.keyring = {
+      get_bin = mkOption {
+        type = types.str;
+        default = "fido2-keyring-get";
+        description = "External keyring helper executable for keyring/passage slots and command stdin/env unlocking.";
       };
     };
 

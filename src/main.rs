@@ -33,7 +33,7 @@ enum Command {
     },
     /// Fetch a single secret and write it to stdout
     Get {
-        /// Secret spec (bw:<item>, bao:<path>#<field>, bao-self, infisical:[<path>#]<name>, infisical-self)
+        /// Secret spec (bw:<item>, bao:<path>#<field>, bao-self, infisical:[<path>#]<name>, infisical-self, keyring:<entry>, passage:<entry>, fido2-keyring:<entry>)
         #[arg(value_name = "SPEC")]
         spec: String,
         /// Force `bw sync` before fetching Bitwarden secrets

@@ -8,6 +8,7 @@ use crate::bitwarden::Bitwarden;
 use crate::broker::{harden_process, MemfdStore, SecretStore};
 use crate::config::{self, load_config, resolve_config_path, Config};
 use crate::infisical::{self, InfisicalClient};
+use crate::local;
 use crate::openbao::{self, OpenbaoClient};
 use crate::secret::{secret_string, strip_trailing_newlines, SecretString};
 use crate::session::FORBIDDEN_ENV;
@@ -18,7 +19,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-const VALID_SPEC_FORMATS: &str = "valid formats: bw:<item>, bao:<path>#<field>, bao-self, infisical:<name>, infisical:<secretPath>#<name>, infisical-self";
+const VALID_SPEC_FORMATS: &str = "valid formats: bw:<item>, bao:<path>#<field>, bao-self, infisical:<name>, infisical:<secretPath>#<name>, infisical-self, keyring:<entry>, passage:<entry>, fido2-keyring:<entry>";
 
 /// Parsed ad-hoc secret specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,9 @@ pub enum AdhocSpec {
         name: String,
     },
     InfisicalSelf,
+    Keyring {
+        entry: String,
+    },
 }
 
 /// Options for `jit-auth get`.
@@ -106,6 +110,18 @@ pub fn parse_spec(raw: &str) -> Result<AdhocSpec> {
             name: rest.to_string(),
         });
     }
+    if let Some(entry) = raw
+        .strip_prefix("keyring:")
+        .or_else(|| raw.strip_prefix("passage:"))
+        .or_else(|| raw.strip_prefix("fido2-keyring:"))
+    {
+        if entry.is_empty() || entry == "REPLACE-ME" {
+            bail!("invalid keyring spec '{raw}': entry cannot be empty or REPLACE-ME ({VALID_SPEC_FORMATS})");
+        }
+        return Ok(AdhocSpec::Keyring {
+            entry: entry.to_string(),
+        });
+    }
     bail!("invalid secret spec '{raw}' ({VALID_SPEC_FORMATS})")
 }
 
@@ -153,6 +169,11 @@ fn validate_backend_for_spec(cfg: &Config, spec: &AdhocSpec) -> Result<()> {
         AdhocSpec::InfisicalSelf => {
             if cfg.backend.infisical.addr.is_empty() || cfg.backend.infisical.addr == "REPLACE-ME" {
                 bail!("backend.infisical.addr is not set (required for Infisical specs)");
+            }
+        }
+        AdhocSpec::Keyring { .. } => {
+            if cfg.backend.keyring.get_bin.is_empty() {
+                bail!("backend.keyring.get_bin is empty");
             }
         }
     }
@@ -243,6 +264,9 @@ impl AuthCache {
             AdhocSpec::InfisicalSelf => {
                 let inf = self.ensure_infisical(cfg)?;
                 Ok(secret_string(inf.token().to_string()))
+            }
+            AdhocSpec::Keyring { entry } => {
+                local::fetch_keyring(&cfg.backend.keyring.get_bin, entry)
             }
         }
     }
@@ -424,6 +448,24 @@ mod tests {
             parse_spec("infisical-self").unwrap(),
             AdhocSpec::InfisicalSelf
         );
+        assert_eq!(
+            parse_spec("keyring:k8s/kubeconfig").unwrap(),
+            AdhocSpec::Keyring {
+                entry: "k8s/kubeconfig".into()
+            }
+        );
+        assert_eq!(
+            parse_spec("passage:db/password").unwrap(),
+            AdhocSpec::Keyring {
+                entry: "db/password".into()
+            }
+        );
+        assert_eq!(
+            parse_spec("fido2-keyring:sops/age").unwrap(),
+            AdhocSpec::Keyring {
+                entry: "sops/age".into()
+            }
+        );
     }
 
     #[test]
@@ -447,6 +489,12 @@ mod tests {
             "infisical:/path#REPLACE-ME",
             "bao-self:extra",
             "infisical-self:extra",
+            "keyring:",
+            "keyring:REPLACE-ME",
+            "passage:",
+            "passage:REPLACE-ME",
+            "fido2-keyring:",
+            "fido2-keyring:REPLACE-ME",
         ] {
             let err = parse_spec(bad).expect_err(&format!("should reject {bad:?}"));
             let msg = err.to_string();

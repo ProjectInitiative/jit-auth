@@ -9,6 +9,7 @@ pub mod fido2_keyring;
 pub mod infisical;
 pub mod keyring;
 pub mod lease;
+pub mod local;
 pub mod ls;
 pub mod openbao;
 pub mod secret;

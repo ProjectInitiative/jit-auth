@@ -74,6 +74,11 @@ tests/             unit + integration tests (session, broker, backends, config, 
 - Supports `set` modes `--lines`, `--bw-apikey`, `--bao-approle`, and
   `--infisical-auth` (or piped stdin).
 
+## Provider roadmap
+
+- **Supported now:** Bitwarden (`bw` CLI), OpenBao (HTTP, compatible with HashiCorp Vault `/v1/`), Infisical (HTTP Universal Auth), local `keyring`/`passage` (`fido2-keyring`), generic `command` (shimming KeePassXC, `sops`, `pass`, `gopass`, `secret-tool`, macOS Keychain, `op`, and cloud CLIs with optional FIDO2 stdin/env unlock).
+- **Planned cloud/native:** HashiCorp Vault (explicit config/docs), Bitwarden Secrets Manager (`bws`), 1Password (`op` / Connect), Doppler, AWS Secrets Manager / SSM, GCP Secret Manager, Azure Key Vault, and native KeePassXC/SOPS/`pass`/OS-keychain adapters if ever needed beyond `command`.
+
 ## Roadmap
 
 1. Config schema + validation (`config.toml`), app/slot/binding resolution.

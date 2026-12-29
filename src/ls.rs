@@ -106,6 +106,19 @@ fn source_status(cfg: &Config, app: &AppConfig) -> String {
                 format!("infisical:{}#{}", path, slot.field)
             }
             SlotSource::InfisicalSelf => "infisical_self".to_string(),
+            SlotSource::Keyring => {
+                if slot.item.is_empty() || slot.item == "REPLACE-ME" {
+                    unconfigured = true;
+                }
+                format!("keyring:{}", slot.item)
+            }
+            SlotSource::Command => {
+                let prog = slot.command.first().map(String::as_str).unwrap_or("");
+                if prog.is_empty() {
+                    unconfigured = true;
+                }
+                format!("command:{prog}")
+            }
         };
         if !desc.is_empty() {
             items.insert(desc);
